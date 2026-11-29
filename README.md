@@ -7,7 +7,7 @@
 ![GHCR](https://img.shields.io/badge/镜像-ghcr.io-blue)
 ![License](https://img.shields.io/badge/许可-MIT-green)
 
-> **当前版本：v1.10.2**（以 `gt7_version.py` 为唯一版本源）
+> **当前版本：v1.10.3**（以 `gt7_version.py` 为唯一版本源）
 > —— **路面材质 + 直接测得的 G 力 + 压路肩事件**。
 >
 > 这几版的东西全部来自**真机抓包 + 逐字节对拍**（10783 / 21175 帧 C，11436 帧 B），
