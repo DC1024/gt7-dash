@@ -97,6 +97,20 @@ class TestThresholdApi:
         finally:
             c.close()
 
+    @pytest.mark.parametrize("endpoint,key", [
+        ("archive-after", "archive_after_days"),
+        ("trash-retention", "trash_retention_days"),
+    ])
+    def test_days_reject_boolean_without_changing_policy(self, srv, hist, endpoint, key):
+        path = f"/api/v1/settings/{endpoint}"
+        for value, expected_status, expected_days in [
+            (30, 200, 30), (False, 400, 30), (True, 400, 30), (0, 200, 0),
+        ]:
+            status, _ = self._req(srv, path, {"value": value})
+            assert status == expected_status
+            saved = json.loads((hist / "settings.json").read_text(encoding="utf-8"))
+            assert saved[key] == expected_days
+
     def test_GET_返回阈值与默认值(self, srv):
         st, d = self._req(srv, "/api/v1/settings")
         assert st == 200

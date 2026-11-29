@@ -5044,7 +5044,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
             body = self._read_json_body()
             try:
-                v = float(body.get("value"))
+                raw = body.get("value")
+                if isinstance(raw, bool):
+                    raise ValueError("布尔值不是天数")
+                v = float(raw)
             except (TypeError, ValueError):
                 self._send_json({"error": "value 必须是数字（天数，0=永不清理）"},
                                 400, cors=False)
@@ -5139,7 +5142,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
             body = self._read_json_body()
             try:
-                v = float(body.get("value"))
+                raw = body.get("value")
+                if isinstance(raw, bool):
+                    raise ValueError("布尔值不是天数")
+                v = float(raw)
             except (TypeError, ValueError):
                 self._send_json({"error": "value 必须是数字（天数，0=不自动归档）"},
                                 400, cors=False)
