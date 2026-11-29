@@ -281,7 +281,9 @@ def print_conclusion(bcast_ok: bool, hb_ok: bool, ping_ok: bool) -> None:
     print(f"\n\033[1m[5/5] 诊断结论\033[0m")
     print("─" * 58)
 
-    if bcast_ok:
+    if hb_ok:
+        c_ok("被动监听期间未收到广播，主动心跳后已收到遥测。")
+    elif bcast_ok:
         print("""
 \033[32m● 网络层正常\033[0m —— 已经能收到 PS5 广播。
 
@@ -353,7 +355,7 @@ def main() -> int:
         hb_ok = try_heartbeat(ps5, seconds=6.0) > 0
 
     print_conclusion(bcast_ok, hb_ok, ping_ok)
-    return 0 if bcast_ok else 1
+    return 0 if bcast_ok or hb_ok else 1
 
 
 if __name__ == "__main__":
