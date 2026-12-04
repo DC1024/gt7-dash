@@ -182,6 +182,20 @@ curl "http://<本机IP>:8787/api/v1/docs"                    # 文档本体（ma
 它是独立仓库、独立进程：[`gt7-coach`](https://github.com/DC1024/gt7-coach)。
 纯本地判断、零云依赖、纯标准库。
 
+### 在同一台 Linux 主机上启用集成教练
+
+在已经运行 Dash 的 Compose 项目目录执行以下命令。Dashboard 镜像需要包含 `GT7_COACH_UPSTREAM` 网关功能；使用尚未发版的源码时，先用 `docker build -t gt7-dash:coach-ui .` 构建，并在当前 shell 执行 `export GT7_IMAGE=gt7-dash:coach-ui`。
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.coach.yml up -d --no-deps gt7-dashboard gt7-coach
+```
+
+打开原仪表盘地址（默认 `8787`），从「语音与教练」选择播报内容和音色，在实时页手动开启声音。Coach 只监听本机 `8788`。离线语音包随镜像提供，云服务按需配置。当前固定的官方 Coach 镜像对应提交 `499f688`、平台 `linux/amd64`；其他架构可用 `GT7_COACH_IMAGE` 指向按同一提交构建的适配镜像。
+
+配置和缓存写入 `./coach-data`。迁移已有 Coach 时先备份原数据，停止原 Coach 以释放端口，用 `GT7_COACH_DATA_DIR` 指向已有目录，并沿用原密钥环境变量。请确保同一目录只由一个 Coach 实例写入。撤回集成时，先用两份 Compose 文件 `stop gt7-coach`，再用基础文件 `docker compose up -d --no-deps gt7-dashboard` 恢复独立仪表盘；这两步保留数据目录和当前录制进程。
+
+### 外置 Coach 或跨机器使用
+
 ```bash
 # 在**玩家电脑**上跑（扬声器旁边，不是服务器）
 git clone https://github.com/DC1024/gt7-coach && cd gt7-coach
