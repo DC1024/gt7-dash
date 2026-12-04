@@ -4508,6 +4508,10 @@ t_video   = t_session − offset_s                  ← ffmpeg -ss 要的是这�
   判定**——轮胎寿命请看游戏内 HUD 自行判断。胎温（`tyre_temp`）协议里有，
   但列式存储未存、且温度 ≠ 磨损，不要拿它当磨损用。
 
+## 可选教练服务
+
+启用 `GT7_COACH_UPSTREAM` 后，仪表盘同一地址可访问 Coach 的 `/api/v1/coach/` 接口。实时页面轮询 `state`。`say` 为消费后清空的队列，多页面显示请使用 `state`。`GET health` 用于确认教练是否在线，`GET voicepack` 返回离线音频清单，`GET tts/config` 返回当前音色配置。设置写入、音频播放和试听仍由 Coach 处理。部署和回滚见 README 的「赛道工程师」一节。
+
 ## 圈剖面（给赛道工程师 / 第三方按位置索引一圈）
 
 `GET /api/v1/sessions/<文件名>/profile?lap=N&step=5&prominence=12`
