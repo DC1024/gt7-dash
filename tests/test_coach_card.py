@@ -54,9 +54,12 @@ class TestCardMarkup:
         """
         assert "'c-coach':'赛道工程师'" in src        # 标题表
         assert "{id:'c-coach'" in src                 # 默认布局列表
-        # 顺序也要对：教练卡在 HTML 里是第一张，默认布局里也得是第一个，
-        # 否则 applyLayout 一重排它就跑位了。
-        assert src.index("{id:'c-coach'") < src.index("{id:'c-rpm'")
+        # 首排并列驾驶读数和圈速，其后才显示遥测图表和整行教练卡。
+        defaults = src.split('const DEFAULT_CARDS = [', 1)[1].split('];', 1)[0]
+        cards = re.findall(r"id:'([^']+)',\s*span:(\d)", defaults)
+        assert cards[:4] == [('c-rpm', '1'), ('c-lap', '1'),
+                             ('c-map', '1'), ('c-chart', '1')]
+        assert cards[-1] == ('c-coach', '2')
 
     def test_new_cards_are_spliced_not_appended(self, src):
         """🔴 旧存档「缺啥补啥」必须按默认位置**插入**，不能 push 到末尾 ——

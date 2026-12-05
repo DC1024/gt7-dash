@@ -11272,9 +11272,9 @@ b, output, td.num { font-variant-numeric:tabular-nums; }
 .card h2 { font-size:11.5px; font-weight:600; color:var(--muted);
   text-transform:uppercase; letter-spacing:.16em; margin-bottom:10px;
   padding-left:9px; border-left:3px solid var(--accent); }
-.dials { display:flex; align-items:center; justify-content:space-around; }
-.gauge { position:relative; width:132px; height:132px; }
-.gauge svg { transform:rotate(135deg); }
+.dials { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:12px; }
+.gauge { position:relative; width:100px; height:100px; }
+.gauge svg { width:100%; height:100%; transform:rotate(135deg); }
 /* SVG 的 presentation attribute 里不能用 var()，转速环的上色只能走 CSS */
 .gauge .bg-ring { stroke:var(--cv-ring); }
 #rpmArc { stroke:var(--accent); transition:stroke .15s; }
@@ -11282,11 +11282,17 @@ b, output, td.num { font-variant-numeric:tabular-nums; }
   flex-direction:column; align-items:center; justify-content:center; }
 /* 读数字号统一挂 --num-scale（个性化面板的「读数缩放」只改这一个变量），
    避免面板去逐个重写这里的 font-size。 */
-.gauge-val b { font-size:calc(22px * var(--num-scale)); font-family:var(--mono); }
+.gauge-val b { font-size:calc(16px * var(--num-scale)); font-family:var(--mono); }
 .gauge-val span { font-size:11px; color:var(--muted); }
-.speed { text-align:center; }
-.speed b { font-size:calc(34px * var(--num-scale)); font-family:var(--mono); }
-.speed span { display:block; font-size:11px; color:var(--muted); }
+.speed { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 16px; }
+#speed, #gear, #liveLapTime { font-family:var(--mono); line-height:1.1; }
+#speed { font-size:calc(clamp(48px,5vw,76px) * var(--num-scale)); }
+#gear { color:var(--accent); font-size:calc(28px * var(--num-scale)); white-space:nowrap; }
+#speedUnit, .speed-history { color:var(--muted); font-size:12px; }
+.speed-history { display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:8px; }
+.speed-history b { color:var(--text); font-family:var(--mono); }
+.live-lap-time { margin-bottom:10px; color:var(--muted); font-size:12px; }
+#liveLapTime { display:block; color:var(--text); font-size:calc(clamp(28px,3vw,40px) * var(--num-scale)); }
 .bar-row { display:flex; align-items:center; gap:8px; margin-bottom:7px;
   font-size:12px; }
 .bar-row label { width:52px; color:var(--muted); flex-shrink:0; }
@@ -12073,8 +12079,12 @@ th { color:var(--muted); font-weight:500; }
     </div>
 
     <div class="card" id="c-rpm">
-      <h2>转速与速度</h2>
+      <h2>驾驶读数</h2>
       <div class="dials">
+        <div class="speed">
+          <div><b id="speed">--</b> <span id="speedUnit">km/h</span></div>
+          <b id="gear">-- 档</b>
+        </div>
         <div class="gauge">
           <svg width="132" height="132" viewBox="0 0 132 132">
             <circle class="bg-ring" cx="66" cy="66" r="54" fill="none"
@@ -12086,19 +12096,14 @@ th { color:var(--muted); font-weight:500; }
               stroke-linecap="round" />
           </svg>
           <div class="gauge-val">
-            <b id="rpm">0</b><span id="gear">N 档</span>
+            <b id="rpm">--</b><span>rpm</span>
             <span id="gaugeMax" style="font-size:10px;color:var(--muted)"></span>
           </div>
         </div>
-        <div class="speed">
-          <b id="speed">0</b><span id="speedUnit">km/h</span>
-          <div style="margin-top:10px;font-size:11px;color:var(--muted)">
-            本场极速 <b id="maxspeed" style="font-family:var(--mono)">-</b>
-          </div>
-          <div style="margin-top:4px;font-size:11px;color:var(--muted)">
-            近10秒 <b id="maxspeed10" style="font-family:var(--mono)">-</b>
-          </div>
-        </div>
+      </div>
+      <div class="speed-history">
+        <span>本场极速 <b id="maxspeed">--</b></span>
+        <span>近 10 秒极速 <b id="maxspeed10">--</b></span>
       </div>
       <div class="shiftlamp" id="shiftLamp">
         <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
@@ -12145,6 +12150,7 @@ th { color:var(--muted); font-weight:500; }
 
     <div class="card" id="c-lap">
       <h2 id="lapCardTitle">圈速与油量</h2>
+      <div class="live-lap-time">当前圈用时<b id="liveLapTime">--:--.---</b></div>
       <div class="laps">
         <div><span>当前圈</span><b id="lapNo">-</b></div>
         <div><span>最快圈</span><b id="bestLap">--:--.---</b></div>
@@ -12508,7 +12514,9 @@ function render(s) {
   // 菜单态（lap=65535）圈号/圈速都是无意义值，显示占位
   const inMenu = L.lap == null || L.lap >= 65000;
   $('lap').textContent = inMenu ? '--' : L.lap;
-  $('laptime').textContent = (!s.connected || inMenu) ? '--:--.---' : fmtLap(s.lap_time);
+  const lapTimeText = (!s.connected || inMenu) ? '--:--.---' : fmtLap(s.lap_time);
+  $('laptime').textContent = lapTimeText;
+  $('liveLapTime').textContent = lapTimeText;
   $('hz').textContent = s.frames;
   const lay = s.layouts || {};
   $('layout').textContent = Object.keys(lay).map(k => k + ':' + lay[k]).join(' ');
@@ -12931,7 +12939,7 @@ function drawChart(hist) {
   //    纯粹是尺度假象。每个通道独立 Y 轴 + 参考网格 + 刻度值。
   // SVG 尺寸用容器实际像素宽（每 100ms 重画，跟随窗口变化），
   // 不用 viewBox 拉伸——拉伸会把刻度文字拽变形。
-  const W = Math.max(320, (wrap.clientWidth || 600) | 0);
+  const W = wrap.clientWidth || 600;
   const PADL = 6, PADR = 36;               // 右侧留白放 Y 刻度值
   const PW = W - PADL - PADR;
   const FH = 52, XLH = 15;                 // 分面绘图高 / 底部时间轴行高
@@ -14761,23 +14769,23 @@ function pollCoach(){
 // 本来就应该按设备存；也避免给服务端加写入接口。
 const LAYOUT_KEY = 'gt7_layouts_v2';   // v2：默认布局重排过，废弃旧存档
 const CARD_TITLES = {
-  'c-rpm':'转速与速度', 'c-pedal':'踏板与 G 力', 'c-lap':'圈速与能量',
+  'c-rpm':'驾驶读数', 'c-pedal':'踏板与 G 力', 'c-lap':'圈速与能量',
   'c-gball':'G 力球', 'c-gg':'G-G 图', 'c-map':'行车轨迹',
   'c-chart':'实时曲线', 'c-wheel':'四轮状态',
   'c-engine':'引擎健康', 'c-race':'比赛信息', 'c-coach':'赛道工程师',
 };
 const DEFAULT_CARDS = [
-  {id:'c-coach',span:2, show:true},
   {id:'c-rpm',  span:1, show:true},
-  {id:'c-pedal',span:1, show:true},
   {id:'c-lap',  span:1, show:true},
+  {id:'c-map',  span:1, show:true},
+  {id:'c-chart',span:1, show:true},
+  {id:'c-pedal',span:1, show:true},
+  {id:'c-wheel',span:1, show:true},
   {id:'c-gball',span:1, show:true},
   {id:'c-gg',   span:1, show:true},
-  {id:'c-wheel',span:1, show:true},
   {id:'c-engine',span:1, show:true},
   {id:'c-race', span:1, show:true},
-  {id:'c-map',  span:2, show:true},
-  {id:'c-chart',span:2, show:true},
+  {id:'c-coach',span:2, show:true},
 ];
 let layoutState = {
   layouts: [{name:'默认布局', builtin:true,
