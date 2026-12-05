@@ -58,6 +58,8 @@
 解压后先双击 `run-recorder.bat` 接收数据，再双击 `run-dashboard.bat` 打开
 http://127.0.0.1:8787 查看。
 
+Windows 可选教练配套包可由 `packaging/windows-coach/build.ps1 -CoachRepository <Coach仓库路径> -OutputDirectory <输出目录>` 构建。需要 PyInstaller 和固定提交 `499f688` 的 Coach 源码。把生成的 ZIP 解压到对应本分支构建的 Dash 基础包目录，先启动接收器，再双击 `gt7-coach.exe` 同时启动 Dashboard 和 Coach。浏览器通过 `8787` 访问，设置保存在 `data/coach-ui.json`。
+
 ## ✨ 特性
 
 - **实时仪表盘**：转速表 / 速度 / 档位 / 踏板（含 20 秒踏板轨迹面积图）/
