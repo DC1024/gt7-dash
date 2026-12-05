@@ -450,13 +450,13 @@ class TestTtsSettingsPageWiring:
     """语音 / TTS 独立设置页（/tts）与主仪表盘入口守卫。"""
 
     def test_dashboard_has_entries_to_tts_page(self, page):
-        assert '<a href="/tts">语音TTS</a>' in page
+        assert '<a href="/tts" aria-label="语音与教练"' in page
         assert 'id="coachTtsLink" href="/tts"' in page
 
     def test_tts_page_markup_and_endpoints(self, dash):
         html = dash.build_tts_page()
         assert "<html" in html.lower()
-        assert "语音 / TTS 设置" in html
+        assert "语音与教练" in html
         for eid in ("coachAddrInp", "vpEnabled", "ttsEnabled", "ttsProvider",
                     "ttsWorkspace", "ttsApiBase", "ttsKeyEnv", "ttsModel",
                     "ttsVoice", "ttsInstructions", "ttsSpeed", "ttsMaxChars",
