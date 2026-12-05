@@ -101,7 +101,8 @@ _CHANGELOG_ONLY: set[str] = set()
 
 def _commits(rev_range: str) -> list[tuple[str, str, str]]:
     """[(sha, subject, body)]"""
-    raw = _git("log", "--reverse", "--format=%H%x1f%s%x1f%b%x1e", rev_range)
+    # PR CI checks out a synthetic merge. Its parents already contain the user-facing changes.
+    raw = _git("log", "--no-merges", "--reverse", "--format=%H%x1f%s%x1f%b%x1e", rev_range)
     out = []
     for rec in raw.split("\x1e"):
         rec = rec.strip("\n")
