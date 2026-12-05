@@ -16,6 +16,7 @@
 - 主动心跳收到遥测时报告成功并返回零（`diagnose`）
 - 归档与回收站保留天数拒绝布尔值并保留原设置（`settings`）
 - expose health and readback endpoints for deployment checks（`coach`）
+- ignore synthetic merge commits in PR checks（`changelog`）
 ### 文档
 - describe unified Coach endpoints and polling semantics（`api`）
 ### 工程
