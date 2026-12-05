@@ -1,5 +1,7 @@
 # 运行数据与个人文件不入库
 data/
+coach-data/
+.env
 *.jsonl
 .workbuddy/
 __pycache__/

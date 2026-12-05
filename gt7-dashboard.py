@@ -44,9 +44,11 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import http.client
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -4508,6 +4510,10 @@ t_video   = t_session − offset_s                  ← ffmpeg -ss 要的是这�
   判定**——轮胎寿命请看游戏内 HUD 自行判断。胎温（`tyre_temp`）协议里有，
   但列式存储未存、且温度 ≠ 磨损，不要拿它当磨损用。
 
+## 可选教练服务
+
+启用 `GT7_COACH_UPSTREAM` 后，仪表盘同一地址可访问 Coach 的 `/api/v1/coach/` 接口。实时页面轮询 `state`。`say` 为消费后清空的队列，多页面显示请使用 `state`。`GET health` 用于确认教练是否在线，`GET voicepack` 返回离线音频清单，`GET tts/config` 返回当前音色配置。设置写入、音频播放和试听仍由 Coach 处理。部署和回滚见 README 的「赛道工程师」一节。
+
 ## 圈剖面（给赛道工程师 / 第三方按位置索引一圈）
 
 `GET /api/v1/sessions/<文件名>/profile?lap=N&step=5&prominence=12`
@@ -4655,6 +4661,33 @@ except ImportError:                     # pragma: no cover - 裁剪部署兜底
     APP_VERSION = "0.0.0"
 
 DEFAULT_PORT = 8787
+
+
+_COACH_PREFIX = "/api/v1/coach/"
+_COACH_ROUTES = {
+    "GET": {"state", "health", "say", "history", "panel", "cloud", "config", "voicepack", "tts", "tts/config"},
+    "POST": {"panel", "cloud", "config", "tts/config", "tts/cache/clear", "tts"},
+}
+_COACH_AUDIO_ROUTE = re.compile(
+    r"(?:voicepack/clips/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.(?:wav|mp3|ogg|opus)"
+    r"|tts/[0-9a-f]{16}\.(?:mp3|wav|opus|pcm))"
+)
+_COACH_RESPONSE_LIMIT = 8 * 1024 * 1024
+_COACH_TIMEOUT = 6.0
+
+
+def _coach_upstream():
+    """启动时只接受固定 HTTP(S) 源，浏览器请求不能指定目标。"""
+    raw = os.environ.get("GT7_COACH_UPSTREAM", "").strip()
+    if not raw:
+        return None
+    upstream = urlparse(raw)
+    if (upstream.scheme not in ("http", "https") or not upstream.hostname
+            or upstream.username is not None or upstream.path not in ("", "/")
+            or re.search(r"[?#;\\\x00-\x20\x7f]", raw)
+            or upstream.port == 0):
+        raise ValueError("GT7_COACH_UPSTREAM 需要 http(s)://主机[:端口]")
+    return upstream
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
@@ -4918,6 +4951,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
            浏览器对"非简单请求"会先发 OPTIONS，这里按方法区分：
            `Access-Control-Request-Method: POST` ⇒ 拒绝（回 403）。
         """
+        if self.path.startswith(_COACH_PREFIX):
+            self._send_json({"error": "教练网关仅限同源访问"}, 403)
+            return
         req_method = (self.headers.get("Access-Control-Request-Method") or "").upper()
         if req_method and req_method != "GET":
             self._send_json({"error": "跨站写入被拒绝"}, 403)
@@ -5023,6 +5059,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"error": "Host 不被允许",
                  "hint": "如通过域名访问，请启动时加 --allow-host 你的域名"}, 400)
             return
+        if self.path.startswith(_COACH_PREFIX):
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "").lower()
+            site = self.headers.get("Sec-Fetch-Site", "").lower()
+            # HTTPS 反向代理终结 TLS 时，由浏览器的 same-origin 元数据确认源。
+            origins = {"http://" + host}
+            if site == "same-origin":
+                origins.add("https://" + host)
+            if site not in ("", "same-origin", "none") or (origin and origin.lower() not in origins):
+                self.close_connection = self._body_consumed = True
+                self._reject_cross_site()
+                return
+            return self._coach_gateway()
         if not self._same_site():
             self._reject_cross_site()
             return
@@ -5036,6 +5085,81 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                  "detail": str(e)}, 500, cors=True)
             except Exception:
                 pass
+
+    def _coach_gateway(self) -> None:
+        upstream = getattr(self.server, "coach_upstream", None)
+        route = self.path.removeprefix(_COACH_PREFIX)
+        audio = self.command == "GET" and _COACH_AUDIO_ROUTE.fullmatch(route)
+        if not upstream or (route not in _COACH_ROUTES[self.command] and not audio):
+            self.close_connection = self._body_consumed = True
+            self._send_json({"error": "教练接口未启用或路径不受支持"}, 404)
+            return
+
+        body = None
+        headers = {}
+        lengths = self.headers.get_all("Content-Length", [])
+        length = lengths[0] if lengths else "0"
+        if (len(lengths) > 1 or self.headers.get_all("Transfer-Encoding")
+                or not re.fullmatch(r"[0-9]{1,10}", length)):
+            self.close_connection = self._body_consumed = True
+            self._send_json({"error": "请求体长度无效"}, 400)
+            return
+        size = int(length)
+        if size > self._MAX_DRAIN_BYTES or (self.command == "GET" and size):
+            self.close_connection = self._body_consumed = True
+            self._send_json({"error": "请求体超过限制"}, 413)
+            return
+        if self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                self.close_connection = self._body_consumed = True
+                self._send_json({"error": "需要 application/json"}, 415)
+                return
+            self._body_consumed = True
+            self.connection.settimeout(_COACH_TIMEOUT)
+            try:
+                body = self.rfile.read(size)
+            except TimeoutError:
+                self.close_connection = True
+                self._send_json({"error": "请求体读取超时"}, 408)
+                return
+            finally:
+                self.connection.settimeout(self.timeout)
+            if len(body) != size:
+                self.close_connection = True
+                self._send_json({"error": "请求体不完整"}, 400)
+                return
+            headers["Content-Type"] = "application/json"
+
+        # 直连配置的主机。http.client 不跟随重定向，也不读取系统代理或凭据。
+        client = http.client.HTTPSConnection if upstream.scheme == "https" else http.client.HTTPConnection
+        conn = client(upstream.hostname, upstream.port, timeout=_COACH_TIMEOUT)
+        try:
+            conn.request(self.command, _COACH_PREFIX + route, body=body, headers=headers)
+            with conn.getresponse() as response:
+                ctype = response.getheader("Content-Type", "application/octet-stream")
+                if (response.status < 200 or 300 <= response.status < 400 or re.search(r"[\x00-\x1f\x7f]", ctype)
+                        or response.getheader("Content-Encoding", "identity") != "identity"
+                        or (response.length or 0) > _COACH_RESPONSE_LIMIT):
+                    self._send_json({"error": "教练响应不受支持"}, 502)
+                    return
+                expected = response.length
+                data = response.read(_COACH_RESPONSE_LIMIT + 1)
+                if len(data) > _COACH_RESPONSE_LIMIT or (expected is not None and len(data) != expected):
+                    self._send_json({"error": "教练响应长度无效"}, 502)
+                    return
+                status = response.status
+        except TimeoutError:
+            self._send_json({"error": "教练服务超时"}, 504)
+            return
+        except (OSError, http.client.HTTPException, ValueError):
+            self._send_json({"error": "教练服务连接失败"}, 502)
+            return
+        finally:
+            conn.close()
+        self._send_body(data, ctype, status, attach=True, extra=[
+            ("X-Content-Type-Options", "nosniff"),
+            ("Content-Security-Policy", "sandbox; default-src 'none'"),
+        ])
 
     def _do_post_impl(self) -> None:
         parsed = urlparse(self.path)
@@ -5596,6 +5720,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"error": "Host 不被允许",
                  "hint": "如通过域名访问，请启动时加 --allow-host 你的域名"}, 400)
             return
+        if self.path.startswith(_COACH_PREFIX):
+            return self._coach_gateway()
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -5654,7 +5780,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             elif path in ("/tts", "/tts-settings"):
                 # 语音 / TTS 独立设置页（读写教练服务端的 /api/v1/coach/tts/config）
-                self._send_html(build_tts_page())
+                self._send_html(build_tts_page(bool(getattr(self.server, "coach_upstream", None))))
+
+            elif path == "/trash":
+                self._send_html(_page_shell("回收站", _TRASH_BODY + _SESSIONS_PAGE_JS, '/trash'))
 
             elif path == "/trash-view":
                 # 回收站场次的轻量查看页（判断要不要删除，不必先恢复）
@@ -6473,17 +6602,74 @@ ZOOM_HTML = r"""
 """
 
 
-def build_page() -> str:
-    # 用占位符替换而不是 f-string：整页 CSS/JS 里花括号上千个，
-    # 转义一遍只会让人再也不敢改样式。
-    return HTML_PAGE.replace("/*THEME_CSS*/", THEME_CSS) \
+_NAV_ITEMS = (
+    ("/", "⌁", "实时仪表盘", "实时"),
+    ("/sessions", "◷", "历史场次", "历史"),
+    ("/tracks", "◈", "赛道库", "赛道"),
+    ("/tts", "◉", "语音与教练", "教练"),
+    ("/trash", "□", "回收站", "回收站"),
+)
+_NAV_CSS = """
+.dash-head { display:flex; align-items:center; gap:16px; padding:8px 12px;
+  margin-bottom:12px; border:1px solid var(--line); border-radius:var(--r-card);
+  background:var(--card); color:var(--text); }
+.dash-brand { display:flex; align-items:center; gap:7px; font-weight:700; white-space:nowrap; }
+.dash-brand i { border-radius:5px; padding:3px 5px; color:var(--bg); background:var(--accent); }
+.dash-nav, .dash-actions { display:flex; align-items:center; gap:4px; }
+.dash-nav a, .dash-actions button, .dash-actions summary { font:inherit; font-size:13px;
+  text-decoration:none; white-space:nowrap; padding:7px 9px; border-radius:6px;
+  background:none; color:var(--muted); cursor:pointer; border:1px solid transparent; }
+.dash-nav a[aria-current], .dash-nav a:hover, .dash-actions button:hover {
+  color:var(--accent); background:rgba(var(--accent-rgb),.12); }
+.dash-nav i { font-style:normal; margin-right:5px; }
+.dash-short { display:none; }
+.dash-actions { margin-left:auto; }
+.dash-actions details { position:relative; }
+.dash-menu { position:absolute; z-index:20; top:100%; right:0; display:grid;
+  padding:6px; background:var(--card); border:1px solid var(--line); border-radius:7px; }
+@media (min-width:701px) and (max-width:960px) {
+  .dash-head { gap:4px; } .dash-brand span, .dash-nav i { display:none; }
+  .dash-nav a { padding-inline:6px; }
+}
+@media (max-width:700px) {
+  body:has(.dash-head) { padding-bottom:calc(72px + env(safe-area-inset-bottom)); }
+  .dash-nav { position:fixed; z-index:19; bottom:0; inset-inline:0; display:grid;
+    grid-template-columns:repeat(5,minmax(0,1fr)); gap:2px; background:var(--card);
+    border-top:1px solid var(--line); padding:4px 2px calc(4px + env(safe-area-inset-bottom)); }
+  .dash-nav a { text-align:center; padding:4px 0; font-size:12px; }
+  .dash-nav i { display:block; margin:0; } .dash-short { display:inline; } .dash-long { display:none; }
+}
+"""
+
+
+def _dashboard_nav(active: str) -> str:
+    links = []
+    for path, icon, label, short in _NAV_ITEMS:
+        current = ' aria-current="page"' if path == active else ''
+        links.append(f'<a href="{path}" aria-label="{label}"{current}><i aria-hidden="true">{icon}</i>'
+                     f'<span class="dash-long">{label}</span><span class="dash-short">{short}</span></a>')
+    actions = ''
+    if active == '/':
+        actions = '''<div class="dash-actions"><button id="layoutLink" onclick="toggleLayoutPanel(true)">布局</button>
+          <details><summary>更多</summary><div class="dash-menu" onclick="this.closest('details').open=false">
+          <button id="prefLink" onclick="togglePrefPanel(true)">个性化</button>
+          <button id="glossLink" onclick="toggleGlossary(true)">术语说明</button>
+          <button id="apiLink" onclick="toggleApiPanel(true)">API</button></div></details></div>'''
+    return ('<header class="dash-head"><div class="dash-brand"><i>GT</i><span>GT7 Dash</span></div>'
+            '<nav class="dash-nav" aria-label="主导航">' + ''.join(links) + '</nav>' + actions + '</header>')
+
+
+def build_page(coach_integrated: bool = False) -> str:
+    return HTML_PAGE.replace("__COACH_INTEGRATED__", json.dumps(coach_integrated)) \
+                    .replace("/*THEME_CSS*/", THEME_CSS + _NAV_CSS) \
+                    .replace("<!--DASH_NAV-->", _dashboard_nav("/")) \
                     .replace("/*THEME_BOOT_JS*/", THEME_BOOT_JS) \
                     .replace("/*ZOOM_CSS*/", ZOOM_CSS) \
                     .replace("/*ZOOM_JS*/", ZOOM_JS) \
                     .replace("/*ZOOM_HTML*/", ZOOM_HTML)
 
 
-def _page_shell(title: str, body: str) -> str:
+def _page_shell(title: str, body: str, active: str = '/sessions') -> str:
     """历史页面的统一外壳。刻意与主仪表盘风格一致。"""
     return f"""<!DOCTYPE html>
 <html lang="zh-CN"><head>
@@ -6554,7 +6740,9 @@ td.num {{ font-family:var(--mono); text-align:right; }}
 #loadOv .msg {{ font-size:13.5px; }}
 #loadOv .sub {{ font-size:11.5px; color:var(--muted); margin-top:6px; }}
 {ZOOM_CSS}
+{_NAV_CSS}
 </style></head><body>
+{_dashboard_nav(active)}
 <script>{ZOOM_JS}</script>
 <div id="loadOv"><div class="box">
   <div class="spin"></div>
@@ -6590,7 +6778,6 @@ window.addEventListener('unhandledrejection', function (e) {{
 function renderErr(where, e) {{ console.error('[gt7-dash] ' + where + ' 渲染/取数失败:', e); }}
 </script>
 <div class="top">
-  <a class="back" href="/">&larr; 返回仪表盘</a>
   <h1>{title}</h1>
 </div>
 {body}
@@ -6647,8 +6834,8 @@ function loadTrashSettings() {
       '回收站现有 ' + d.trash_files + ' 个文件（' + d.trash_size_mb + ' MB）'
       + ' · 当前保留 ' + d.trash_retention_days + ' 天';
     document.getElementById('retDays').value = d.trash_retention_days;
-    document.getElementById('nameTpl').value =
-      d.session_name_template || '{车型} {时间} {最快圈}';
+    var nameTpl = document.getElementById('nameTpl');
+    if (nameTpl) nameTpl.value = d.session_name_template || '{车型} {时间} {最快圈}';
     // —— 回收站清单：恢复 / 彻底删除 ——
     var items = d.trash || [];
     document.getElementById('trashSummary').textContent =
@@ -9411,7 +9598,11 @@ def build_sessions_page(hist: Path) -> str:
     <span id="tplMsg" style="font-size:12px;color:var(--muted)"></span>
   </div>
 </div>
+""" + _TRASH_BODY + _SESSIONS_PAGE_JS
+    return _page_shell("历史场次", body)
 
+
+_TRASH_BODY = """
 <div class="card">
   <h2>回收站
     <label style="float:right;font-weight:400;font-size:12px;cursor:pointer;margin-left:12px">
@@ -9442,9 +9633,8 @@ def build_sessions_page(hist: Path) -> str:
              font-family:inherit;font-size:13px">清空回收站</button>
     <span id="retMsg" style="font-size:12px;color:var(--muted)"></span>
   </div>
-  <div id="trashList" style="margin-top:10px"></div>
-</div>""" + _SESSIONS_PAGE_JS
-    return _page_shell("历史场次", body)
+  <div id="trashList" style="margin-top:10px;overflow-x:auto"></div>
+</div>"""
 
 
 # —— 赛道库管理页 / 回收站查看页 共享的样式与脚本 ——
@@ -9783,6 +9973,13 @@ def _logo_for_track(t: dict) -> str:
 _TTS_PAGE_CSS = """
 <style>
 .tts-wrap { max-width:960px; }
+.voice-sections { display:flex; gap:8px; margin:14px 0; }
+.voice-sections [aria-current] { color:var(--accent); border-color:var(--accent); }
+.broadcast-group { padding:10px 0; border-bottom:1px solid var(--line); }
+.broadcast-group label { display:inline-flex; align-items:center; gap:7px; margin:3px 14px 3px 0; }
+.broadcast-group input { accent-color:var(--accent); }
+.broadcast-group > label { font-weight:600; }
+#broadcastMsg { margin:12px 0 6px; }
 .tts-sub { color:var(--muted); font-size:12px; line-height:1.6; margin-bottom:12px; }
 .tts-ctl { display:flex; align-items:center; gap:10px; flex-wrap:wrap; margin:8px 0; font-size:13px; }
 .tts-ctl label { color:var(--muted); font-size:12px; min-width:118px; }
@@ -9842,6 +10039,22 @@ _TTS_PAGE_BODY = """
     <div class="tts-msg" id="coachConnMsg">正在连接赛道工程师…</div>
   </div>
 
+  <nav class="voice-sections" aria-label="语音设置分区">
+    <a class="tts-btn" href="#broadcast">播报内容</a>
+    <a class="tts-btn" href="#output">音色与输出</a>
+  </nav>
+  <section id="broadcast" class="card" aria-labelledby="broadcastTitle">
+    <h2 id="broadcastTitle">播报内容</h2>
+    <div id="broadcastGroups"></div>
+    <form id="coachLimits"><fieldset disabled><legend>播报频率与灵敏度</legend>
+      <label>每圈常规播报上限 <input name="quota" type="number" min="1" step="1" required></label>
+      <label>打滑阈值 <input name="slip" type="number" min="0.02" max="0.50" step="0.01" required></label>
+      <button class="tts-btn" type="submit">保存频率与阈值</button></fieldset>
+      <span role="status" id="limitsMsg"></span></form>
+    <p class="tts-msg" id="broadcastMsg" role="status">正在读取播报设置…</p>
+    <button class="tts-btn" id="broadcastReload" type="button">重读播报设置</button>
+  </section>
+  <section id="output" aria-label="音色与输出" hidden>
   <div class="card">
     <h2>当前生效总览</h2>
     <div class="kv" id="ttsSummaryKv">
@@ -9952,6 +10165,7 @@ _TTS_PAGE_BODY = """
       <span class="tts-msg" id="testMsg"></span>
     </div>
   </div>
+  </section>
 </div>
 """
 
@@ -9984,7 +10198,9 @@ _TTS_PAGE_JS = r"""
     }
     return url;
   }
+  const coachIntegrated = __COACH_INTEGRATED__;
   function defaultCoachUrl(){
+    if (coachIntegrated) return location.origin;
     if (!location.hostname) return 'http://127.0.0.1:8788';
     return location.protocol + '//' + location.hostname + ':8788';
   }
@@ -10023,6 +10239,7 @@ _TTS_PAGE_JS = r"""
   function syncAddrUi(){
     $('coachAddrInp').value = activeCoachUrl;
     const nativeLink = $('coachNativeLink');
+    nativeLink.hidden = coachIntegrated && activeCoachUrl === location.origin;
     nativeLink.href = activeCoachUrl + '/tts';
   }
 
@@ -10096,7 +10313,164 @@ _TTS_PAGE_JS = r"""
     formDirty = false;
   }
 
+  let panelVersion = 0;
+  let panelBusy = false;
+  let panelReading = false;
+  let panelSignature = '';
+  let panelAddress = '';
+  let panelGroups = [];
+
+  async function readCoachJson(path, options){
+    const response = await ttsFetch(path, options);
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const data = await response.json();
+    if (data.error || data.ok === false) throw new Error(data.error || '服务拒绝了请求');
+    return data;
+  }
+
+  function drawGroups(groups){
+    // 只比较可编辑字段，最近播报计数变化时保留正在操作的控件。
+    const signature = JSON.stringify(groups.map(g => [g.id, g.label, g.desc, g.advice, g.muted, g.subs]));
+    panelGroups = groups;
+    if (signature === panelSignature) return;
+    panelSignature = signature;
+    const box = $('broadcastGroups');
+    box.replaceChildren();
+    function toggle(kind, id, text, checked, disabled){
+      const label = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox'; input.dataset[kind] = id;
+      input.checked = checked; input.disabled = disabled;
+      label.append(input, document.createTextNode(text));
+      return label;
+    }
+    for (const group of groups) {
+      const section = document.createElement('div');
+      section.className = 'broadcast-group';
+      section.append(toggle('group', group.id, group.label || group.id, !group.muted, false));
+      const hint = document.createElement('p');
+      hint.className = 'tts-msg';
+      hint.textContent = [group.desc, group.advice, group.muted ? '本组已静音' : ''].filter(Boolean).join(' · ');
+      section.append(hint);
+      for (const sub of group.subs || []) {
+        section.append(toggle('rule', sub.id, sub.label || sub.id, sub.on, group.muted));
+      }
+      box.append(section);
+    }
+  }
+
+  async function syncBroadcast(input){
+    const target = activeCoachUrl;
+    if (panelAddress !== target) {
+      panelAddress = target;
+      panelBusy = panelReading = false;
+      panelSignature = '';
+      $('broadcastGroups').replaceChildren();
+    }
+    if (panelBusy || (panelReading && !input)) return;
+    panelReading = true;
+    const version = ++panelVersion;
+    const current = () => version === panelVersion && target === activeCoachUrl;
+    const msg = $('broadcastMsg');
+    let savingError = '';
+    if (input) {
+      panelBusy = true;
+      $('broadcastGroups').inert = true;
+      msg.textContent = '正在保存…';
+      const group = input.dataset.group;
+      const body = group ? {muted: panelGroups.filter(g => g.id === group ? !input.checked : g.muted).map(g => g.id)}
+                         : {rules: {[input.dataset.rule]: input.checked}};
+      try {
+        await readCoachJson('/api/v1/coach/' + (group ? 'panel' : 'config'), {
+          method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+        });
+      } catch (error) { savingError = '保存失败：' + error.message; }
+      if (!current()) return;
+      panelSignature = ''; // 回读服务端，失败时同样撤回未经确认的勾选。
+    }
+    try {
+      const data = await readCoachJson('/api/v1/coach/panel');
+      if (!current()) return;
+      if (!Array.isArray(data.groups)) throw new Error('服务未返回播报分组');
+      drawGroups(data.groups);
+      if (input || msg.dataset.state !== 'ready') {
+        msg.textContent = savingError || (input ? '已保存' : data.groups.length ? '勾选的内容会参与播报。' : '此服务没有可配置的播报组。');
+        msg.className = 'tts-msg ' + (savingError ? 'err' : '');
+      }
+      msg.dataset.state = 'ready';
+    } catch (error) {
+      if (!current()) return;
+      drawGroups([]);
+      msg.textContent = (savingError ? savingError + '。' : '') + '无法读取播报设置：' + error.message;
+      msg.className = 'tts-msg err'; msg.dataset.state = 'error';
+    } finally {
+      if (current()) { panelBusy = panelReading = false; $('broadcastGroups').inert = false; }
+    }
+  }
+
+  let limitsVersion = 0;
+  async function syncLimits(save){
+    const form = $('coachLimits'), fields = form.querySelector('fieldset');
+    const address = activeCoachUrl, version = ++limitsVersion;
+    const current = () => version === limitsVersion && address === activeCoachUrl;
+    const payload = {gate: {max_per_lap: form.elements.quota.valueAsNumber},
+                     rules: {slip_threshold: form.elements.slip.valueAsNumber}};
+    fields.disabled = true;
+    const reload = $('broadcastReload');
+    reload.disabled = true;
+    const msg = $('limitsMsg');
+    msg.textContent = save ? '正在保存…' : '正在读取…';
+    let savingError = '';
+    if (save) {
+      try {
+        await readCoachJson('/api/v1/coach/config', {method:'POST',
+          headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+      } catch (error) { savingError = '保存失败：' + error.message; }
+      if (!current()) return;
+    }
+    try {
+      const config = await readCoachJson('/api/v1/coach/config');
+      if (!current()) return;
+      form.elements.quota.value = config.gate.max_per_lap;
+      form.elements.slip.value = config.rules.slip_threshold;
+      fields.disabled = false;
+      msg.textContent = savingError || (save ? '已保存' : '');
+    } catch (error) {
+      if (current()) {
+        form.elements.quota.value = form.elements.slip.value = '';
+        msg.textContent = (savingError ? savingError + '。' : '') + '无法读取设置：' + error.message;
+      }
+    } finally {
+      if (current()) reload.disabled = false;
+    }
+  }
+  $('coachLimits').onsubmit = event => { event.preventDefault(); syncLimits(true); };
+  function showVoiceSection(){
+    const output = location.hash !== '#broadcast';
+    $('output').hidden = !output;
+    $('broadcast').hidden = output;
+    document.querySelectorAll('.voice-sections a').forEach(link => {
+      if (link.hash === (output ? '#output' : '#broadcast')) link.setAttribute('aria-current', 'location');
+      else link.removeAttribute('aria-current');
+    });
+    if (!output) { syncBroadcast(); syncLimits(false); }
+  }
+  $('broadcastGroups').addEventListener('change', event => syncBroadcast(event.target));
+  $('broadcastReload').onclick = () => { syncBroadcast(); syncLimits(false); };
+  window.addEventListener('hashchange', showVoiceSection);
+
+  function setOutputAvailable(available){
+    document.querySelectorAll('#output input, #output select, #output textarea, #output button').forEach(el => {
+      if (!['testText', 'testBrowserBtn', 'testStopBtn', 'refreshBtn', 'ttsReloadBtn'].includes(el.id)) el.disabled = !available;
+    });
+    $('testBrowserBtn').disabled = !window.speechSynthesis;
+    $('testBrowserBtn').title = window.speechSynthesis ? '' : '浏览器不支持本地语音';
+  }
+
   function renderStatus(d){
+    setOutputAvailable(true);
+    $('testCloudBtn').disabled = !(d.status && d.status.enabled && d.status.has_key);
+    $('vpTestBtn').disabled = !(d.voicepack && d.voicepack.enabled);
     const st = d.status || {};
     const vp = d.voicepack || {};
     const cfg = d.config || {};
@@ -10160,6 +10534,12 @@ _TTS_PAGE_JS = r"""
   }
 
   function renderOffline(err){
+    setOutputAvailable(false);
+    $('ttsSummaryKv').textContent = '当前输出状态未知。';
+    $('metricsKv').replaceChildren();
+    $('vpBadge').textContent = $('ttsKeyBadge').textContent = '未连接';
+    $('vpBadge').className = $('ttsKeyBadge').className = 'tts-badge warn';
+    $('vpDetail').textContent = $('lastErrLine').textContent = '等待服务连接';
     $('ttsConnDot').className = 'tts-dot err';
     $('coachConnMsg').textContent = '赛道工程师未连接（' + activeCoachUrl + '）：' + err;
     $('coachConnMsg').className = 'tts-msg err';
@@ -10168,14 +10548,18 @@ _TTS_PAGE_JS = r"""
   }
 
   function loadTtsPage(overwriteForm){
+    const target = activeCoachUrl;
+    if (!$('broadcast').hidden) syncBroadcast();
     return ttsFetch('/api/v1/coach/tts/config')
       .then(function(r){
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.json();
       })
       .then(function(d){
-        populateProviders(d.providers, d.config && d.config.provider);
+        if (target !== activeCoachUrl) return;
+        if (!d.config || !d.status) { renderOffline('服务未返回输出配置'); return; }
         if (overwriteForm || !formDirty) {
+          populateProviders(d.providers, d.config.provider);
           fillForm(d.config);
         }
         renderStatus(d);
@@ -10186,6 +10570,7 @@ _TTS_PAGE_JS = r"""
           $('saveMsg').className = 'tts-msg';
         }
       }, function(e){
+        if (target !== activeCoachUrl) return;
         renderErr('loadTtsPage', e);
         renderOffline(e && e.message ? e.message : e);
       });
@@ -10263,6 +10648,7 @@ _TTS_PAGE_JS = r"""
     vpBuffers = {};
     formDirty = false;
     syncAddrUi();
+    if (!$('broadcast').hidden) syncLimits(false);
     loadTtsPage(true);
   };
   $('coachAddrReset').onclick = function(){
@@ -10271,6 +10657,7 @@ _TTS_PAGE_JS = r"""
     vpBuffers = {};
     formDirty = false;
     syncAddrUi();
+    if (!$('broadcast').hidden) syncLimits(false);
     loadTtsPage(true);
   };
 
@@ -10353,7 +10740,9 @@ _TTS_PAGE_JS = r"""
         sample = ['p/off_track', 'p/watch_brake'];
       }
       const baseRaw = m.clips_base_url || '/api/v1/coach/voicepack/clips';
-      const base = /^https?:\/\//i.test(baseRaw) ? baseRaw : (target + baseRaw);
+      const integrated = coachIntegrated && target === location.origin;
+      const base = integrated ? target + '/api/v1/coach/voicepack/clips'
+        : (/^https?:\/\//i.test(baseRaw) ? baseRaw : (target + baseRaw));
       return Promise.all(sample.map(function(tok){
         if (vpBuffers[tok]) return vpBuffers[tok];
         const info = m.clips[tok];
@@ -10454,6 +10843,8 @@ _TTS_PAGE_JS = r"""
   };
 
   syncAddrUi();
+  setOutputAvailable(false);
+  showVoiceSection();
   loadTtsPage(true);
   setInterval(function(){ loadTtsPage(false); }, 3000);
 })();
@@ -10461,9 +10852,9 @@ _TTS_PAGE_JS = r"""
 """
 
 
-def build_tts_page() -> str:
-    """语音 / TTS 独立设置页：复用仪表盘主题外壳，直连教练服务端的 /tts/config。"""
-    return _page_shell("语音 / TTS 设置", _TTS_PAGE_CSS + _TTS_PAGE_BODY + _TTS_PAGE_JS)
+def build_tts_page(coach_integrated: bool = False) -> str:
+    js = _TTS_PAGE_JS.replace("__COACH_INTEGRATED__", json.dumps(coach_integrated))
+    return _page_shell("语音与教练", _TTS_PAGE_CSS + _TTS_PAGE_BODY + js, '/tts')
 
 
 def build_tracks_page(hist: Path) -> str:
@@ -10631,7 +11022,7 @@ drawAllTracks();
   <a class="back" href="/sessions">历史场次</a></div>
 <p style="font-size:13px;color:var(--muted)">赛道库还是空的——先去跑几圈，
   历史场次页加载时会自动识别赛道形状并出现在这里。</p>"""
-    return _page_shell("赛道地图", body)
+    return _page_shell("赛道库", body, '/tracks')
 
 
 def build_trash_view_page(hist: Path, name: str) -> str:
@@ -10646,7 +11037,7 @@ def build_trash_view_page(hist: Path, name: str) -> str:
     if target is None:
         return _page_shell("回收站查看",
             '<div class="card"><h2>文件不存在或已清理</h2>'
-            '<p><a href="/sessions">返回历史场次</a></p></div>')
+            '<p><a href="/trash">返回回收站</a></p></div>', '/trash')
     try:
         st = target.stat()
     except OSError:
@@ -10718,7 +11109,7 @@ function trashAct(name, act){{
 }}
 drawAllTracks();
 </script>"""
-    return _page_shell("回收站查看", body)
+    return _page_shell("回收站查看", body, '/trash')
 
 
 def build_session_page(path: Path, stats: dict, ref_lap_no: int | None = None,
@@ -10896,11 +11287,6 @@ b, output, td.num { font-variant-numeric:tabular-nums; }
   padding:10px 16px; margin-bottom:var(--gap-grid);
   position:sticky; top:var(--pad-body); z-index:10;
   backdrop-filter:blur(10px); box-shadow:var(--shadow-card); }
-/* 顶栏导航：胶囊式，hover 染主题色（深浅色主题通用） */
-.bar .nav { margin-left:auto; display:flex; gap:4px; }
-.bar .nav a { color:var(--muted); text-decoration:none; font-size:13px;
-  padding:5px 12px; border-radius:7px; transition:.12s; }
-.bar .nav a:hover { color:var(--accent); background:rgba(var(--accent-rgb),.12); }
 .dot { width:10px; height:10px; border-radius:50%; background:var(--muted); }
 .dot.on { background:var(--ok); box-shadow:0 0 0 3px rgba(25,135,84,.2); }
 .dot.off { background:var(--bad); }
@@ -10930,9 +11316,9 @@ b, output, td.num { font-variant-numeric:tabular-nums; }
 .card h2 { font-size:11.5px; font-weight:600; color:var(--muted);
   text-transform:uppercase; letter-spacing:.16em; margin-bottom:10px;
   padding-left:9px; border-left:3px solid var(--accent); }
-.dials { display:flex; align-items:center; justify-content:space-around; }
-.gauge { position:relative; width:132px; height:132px; }
-.gauge svg { transform:rotate(135deg); }
+.dials { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:12px; }
+.gauge { position:relative; width:100px; height:100px; }
+.gauge svg { width:100%; height:100%; transform:rotate(135deg); }
 /* SVG 的 presentation attribute 里不能用 var()，转速环的上色只能走 CSS */
 .gauge .bg-ring { stroke:var(--cv-ring); }
 #rpmArc { stroke:var(--accent); transition:stroke .15s; }
@@ -10940,11 +11326,17 @@ b, output, td.num { font-variant-numeric:tabular-nums; }
   flex-direction:column; align-items:center; justify-content:center; }
 /* 读数字号统一挂 --num-scale（个性化面板的「读数缩放」只改这一个变量），
    避免面板去逐个重写这里的 font-size。 */
-.gauge-val b { font-size:calc(22px * var(--num-scale)); font-family:var(--mono); }
+.gauge-val b { font-size:calc(16px * var(--num-scale)); font-family:var(--mono); }
 .gauge-val span { font-size:11px; color:var(--muted); }
-.speed { text-align:center; }
-.speed b { font-size:calc(34px * var(--num-scale)); font-family:var(--mono); }
-.speed span { display:block; font-size:11px; color:var(--muted); }
+.speed { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 16px; }
+#speed, #gear, #liveLapTime { font-family:var(--mono); line-height:1.1; }
+#speed { font-size:calc(clamp(48px,5vw,76px) * var(--num-scale)); }
+#gear { color:var(--accent); font-size:calc(28px * var(--num-scale)); white-space:nowrap; }
+#speedUnit, .speed-history { color:var(--muted); font-size:12px; }
+.speed-history { display:flex; flex-wrap:wrap; gap:4px 18px; margin-top:8px; }
+.speed-history b { color:var(--text); font-family:var(--mono); }
+.live-lap-time { margin-bottom:10px; color:var(--muted); font-size:12px; }
+#liveLapTime { display:block; color:var(--text); font-size:calc(clamp(28px,3vw,40px) * var(--num-scale)); }
 .bar-row { display:flex; align-items:center; gap:8px; margin-bottom:7px;
   font-size:12px; }
 .bar-row label { width:52px; color:var(--muted); flex-shrink:0; }
@@ -11085,6 +11477,8 @@ b, output, td.num { font-variant-numeric:tabular-nums; }
 #c-coach h2 .cspacer { flex:1; }
 #coachDot { width:7px; height:7px; border-radius:50%; background:var(--muted);
   flex-shrink:0; margin:0; }
+#coachConnection { margin-top:8px; color:var(--muted); font-size:12px; }
+#c-coach h2 { flex-wrap:wrap; }
 #coachDot.on { background:var(--ok); box-shadow:0 0 0 3px rgba(63,185,80,.18); }
 #coachDot.off { background:var(--warn); }
 /* #C 复审（用户反馈"不知道要手动点开"）：关闭态改成**实心橙红 + 呼吸闪烁**
@@ -11269,7 +11663,7 @@ th { color:var(--muted); font-weight:500; }
 </style>
 </head>
 <body>
-
+<!--DASH_NAV-->
 <div class="bar">
   <span class="dot wait" id="dot"></span>
   <span class="stat" id="status">连接中…</span>
@@ -11279,15 +11673,6 @@ th { color:var(--muted); font-weight:500; }
   <span class="stat">采样 <b id="hz">-</b></span>
   <span class="stat">包格式 <b id="layout">-</b></span>
   <span class="stat" id="carWrap" style="display:none">车 <b id="carname">-</b></span>
-  <span class="nav">
-    <a href="/sessions">历史场次</a>
-    <a href="/tracks">赛道地图</a>
-    <a href="/tts">语音TTS</a>
-    <a href="#" id="prefLink" onclick="event.preventDefault(); togglePrefPanel(true)">个性化</a>
-    <a href="#" id="layoutLink" onclick="event.preventDefault(); toggleLayoutPanel(true)">布局</a>
-    <a href="#" id="glossLink" onclick="event.preventDefault(); toggleGlossary(true)">术语说明</a>
-    <a href="#" id="apiLink" onclick="event.preventDefault(); toggleApiPanel(true)">API</a>
-  </span>
 </div>
 
 <!-- 术语说明（点「术语说明」弹出，右侧滑入） -->
@@ -11722,8 +12107,8 @@ th { color:var(--muted); font-weight:500; }
       <h2>赛道工程师
         <span id="coachDot" title="连接状态"></span>
         <span class="cspacer"></span>
-        <a id="coachTtsLink" href="/tts" title="打开独立语音与 TTS 设置页（服务商 · 音色 · 语速 · 试听）">TTS设置</a>
-        <button id="coachPanelBtn" title="播报内容开关 + 云措辞模型（用哪个模型润色）">播报设置</button>
+        <a id="coachTtsLink" href="/tts" title="设置播报内容、音色与输出">语音设置</a>
+        <button id="coachPanelBtn" disabled title="播报内容开关 + 云措辞模型（用哪个模型润色）">播报设置</button>
         <button id="coachHistBtn" title="展开/收起播报历史（默认收起：历史会撑高卡片，把下面的「圈速与油量」顶出屏幕）">历史</button>
         <button id="coachMute" title="点击开启语音播报（浏览器要求先有一次点击）">🔇 点我开语音</button>
       </h2>
@@ -11731,14 +12116,19 @@ th { color:var(--muted); font-weight:500; }
       <div class="coach-row"><span>本圈位置</span><b id="coS">--</b></div>
       <div class="coach-row"><span>对比参考圈</span><b id="coDelta">--</b></div>
       <div class="coach-row"><span>下一个刹车点</span><b id="coBrake">--</b></div>
-      <div id="coSay" class="idle">赛道工程师未启动</div>
+      <div id="coachConnection" role="status">正在连接赛道工程师…</div>
+      <div id="coSay" class="idle">等待读取播报</div>
       <div id="coPanel" hidden></div>
       <div id="coHist" hidden></div>
     </div>
 
     <div class="card" id="c-rpm">
-      <h2>转速与速度</h2>
+      <h2>驾驶读数</h2>
       <div class="dials">
+        <div class="speed">
+          <div><b id="speed">--</b> <span id="speedUnit">km/h</span></div>
+          <b id="gear">-- 档</b>
+        </div>
         <div class="gauge">
           <svg width="132" height="132" viewBox="0 0 132 132">
             <circle class="bg-ring" cx="66" cy="66" r="54" fill="none"
@@ -11750,19 +12140,14 @@ th { color:var(--muted); font-weight:500; }
               stroke-linecap="round" />
           </svg>
           <div class="gauge-val">
-            <b id="rpm">0</b><span id="gear">N 档</span>
+            <b id="rpm">--</b><span>rpm</span>
             <span id="gaugeMax" style="font-size:10px;color:var(--muted)"></span>
           </div>
         </div>
-        <div class="speed">
-          <b id="speed">0</b><span id="speedUnit">km/h</span>
-          <div style="margin-top:10px;font-size:11px;color:var(--muted)">
-            本场极速 <b id="maxspeed" style="font-family:var(--mono)">-</b>
-          </div>
-          <div style="margin-top:4px;font-size:11px;color:var(--muted)">
-            近10秒 <b id="maxspeed10" style="font-family:var(--mono)">-</b>
-          </div>
-        </div>
+      </div>
+      <div class="speed-history">
+        <span>本场极速 <b id="maxspeed">--</b></span>
+        <span>近 10 秒极速 <b id="maxspeed10">--</b></span>
       </div>
       <div class="shiftlamp" id="shiftLamp">
         <i></i><i></i><i></i><i></i><i></i><i></i><i></i>
@@ -11809,6 +12194,7 @@ th { color:var(--muted); font-weight:500; }
 
     <div class="card" id="c-lap">
       <h2 id="lapCardTitle">圈速与油量</h2>
+      <div class="live-lap-time">当前圈用时<b id="liveLapTime">--:--.---</b></div>
       <div class="laps">
         <div><span>当前圈</span><b id="lapNo">-</b></div>
         <div><span>最快圈</span><b id="bestLap">--:--.---</b></div>
@@ -12172,7 +12558,9 @@ function render(s) {
   // 菜单态（lap=65535）圈号/圈速都是无意义值，显示占位
   const inMenu = L.lap == null || L.lap >= 65000;
   $('lap').textContent = inMenu ? '--' : L.lap;
-  $('laptime').textContent = (!s.connected || inMenu) ? '--:--.---' : fmtLap(s.lap_time);
+  const lapTimeText = (!s.connected || inMenu) ? '--:--.---' : fmtLap(s.lap_time);
+  $('laptime').textContent = lapTimeText;
+  $('liveLapTime').textContent = lapTimeText;
   $('hz').textContent = s.frames;
   const lay = s.layouts || {};
   $('layout').textContent = Object.keys(lay).map(k => k + ':' + lay[k]).join(' ');
@@ -12595,7 +12983,7 @@ function drawChart(hist) {
   //    纯粹是尺度假象。每个通道独立 Y 轴 + 参考网格 + 刻度值。
   // SVG 尺寸用容器实际像素宽（每 100ms 重画，跟随窗口变化），
   // 不用 viewBox 拉伸——拉伸会把刻度文字拽变形。
-  const W = Math.max(320, (wrap.clientWidth || 600) | 0);
+  const W = wrap.clientWidth || 600;
   const PADL = 6, PADR = 36;               // 右侧留白放 Y 刻度值
   const PW = W - PADL - PADR;
   const FH = 52, XLH = 15;                 // 分面绘图高 / 底部时间轴行高
@@ -13247,6 +13635,7 @@ function coachAcceptUrl(raw){
   return url;
 }
 
+const coachIntegrated = __COACH_INTEGRATED__;
 let coachUrl = (function(){
   const q = new URLSearchParams(location.search).get('coach');
   if (q) {
@@ -13260,10 +13649,10 @@ let coachUrl = (function(){
   }
   try {
     const v = localStorage.getItem(COACH_KEY);
-    // 🔴 localStorage 里的值也要过一遍：它是**上次**写进去的，
-    //    而"上次"可能是旧版本（当时没有白名单）留下的跨源地址。
+    // 旧版本保存的地址也要重新校验。
     if (v) { const ok = coachAcceptUrl(v); if (ok) return ok; }
   } catch (e) { /* 隐私模式下 localStorage 会抛，忽略 */ }
+  if (coachIntegrated) return location.origin;
   if (!location.hostname) return 'http://127.0.0.1:8788';
   return location.protocol + '//' + location.hostname + ':8788';
 })();
@@ -13362,7 +13751,8 @@ function coachVpLoadClip(tok){
     return Promise.resolve(null);
   }
   const file = coachVpManifest.clips[tok].file;
-  const base = coachVpManifest.clips_base_url || '/api/v1/coach/voicepack/clips';
+  const base = (coachIntegrated && coachUrl === location.origin ? '' : coachVpManifest.clips_base_url)
+    || '/api/v1/coach/voicepack/clips';
   const targetUrl = coachUrl;
   const p = fetch(targetUrl + base + '/' + encodeURIComponent(file))
     .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
@@ -13458,6 +13848,13 @@ function coachPlayAudioUrl(url, fallbackFn){
     if (fallbackFn) fallbackFn();
   };
   try {
+    if (coachIntegrated && coachUrl === location.origin) {
+      const path = new URL(url, location.origin).pathname;
+      if (!/^\/api\/v1\/coach\/tts\/[0-9a-f]{16}\.(?:mp3|wav|opus|pcm)$/.test(path)) {
+        fail(); return false;
+      }
+      url = path;
+    }
     const full = /^https?:\/\//i.test(url) ? url
       : (coachUrl + (url.charAt(0) === '/' ? url : '/' + url));
     if (coachAudioEl) {
@@ -14158,6 +14555,9 @@ function renderCoachRef(d, s){
 function renderCoach(d){
   coachRetry = COACH_POLL_MS;
   $('coachDot').className = 'on';
+  $('coachPanelBtn').disabled = false;
+  const connection = d.connected ? '教练已连接 · 正在接收遥测' : '教练已连接 · 等待遥测';
+  if ($('coachConnection').textContent !== connection) $('coachConnection').textContent = connection;
   const s = d.stats || {};
   if (s.voicepack && s.voicepack.enabled && (!coachVpManifest || coachVpManifestUrl !== coachUrl) && !coachVpManifestTried) {
     coachVpLoadManifest();
@@ -14289,6 +14689,8 @@ function renderCoachOff(){
   // 教练没了 → 播报面板也没得改（真值在服务端），顺手收起来
   if (coachPanelOpen) { coachPanelOpen = false; $('coPanel').hidden = true; }
   $('coachPanelBtn').className = '';
+  $('coachPanelBtn').disabled = true;
+  $('coachConnection').textContent = '教练连接失败';
   coachVpManifestTried = false;
   // 指数退避：没装/没起的时候别每 200ms 打一个空端口
   coachRetry = Math.min(coachRetry * 2, 15000);
@@ -14411,23 +14813,23 @@ function pollCoach(){
 // 本来就应该按设备存；也避免给服务端加写入接口。
 const LAYOUT_KEY = 'gt7_layouts_v2';   // v2：默认布局重排过，废弃旧存档
 const CARD_TITLES = {
-  'c-rpm':'转速与速度', 'c-pedal':'踏板与 G 力', 'c-lap':'圈速与能量',
+  'c-rpm':'驾驶读数', 'c-pedal':'踏板与 G 力', 'c-lap':'圈速与能量',
   'c-gball':'G 力球', 'c-gg':'G-G 图', 'c-map':'行车轨迹',
   'c-chart':'实时曲线', 'c-wheel':'四轮状态',
   'c-engine':'引擎健康', 'c-race':'比赛信息', 'c-coach':'赛道工程师',
 };
 const DEFAULT_CARDS = [
-  {id:'c-coach',span:2, show:true},
   {id:'c-rpm',  span:1, show:true},
-  {id:'c-pedal',span:1, show:true},
   {id:'c-lap',  span:1, show:true},
+  {id:'c-map',  span:1, show:true},
+  {id:'c-chart',span:1, show:true},
+  {id:'c-pedal',span:1, show:true},
+  {id:'c-wheel',span:1, show:true},
   {id:'c-gball',span:1, show:true},
   {id:'c-gg',   span:1, show:true},
-  {id:'c-wheel',span:1, show:true},
   {id:'c-engine',span:1, show:true},
   {id:'c-race', span:1, show:true},
-  {id:'c-map',  span:2, show:true},
-  {id:'c-chart',span:2, show:true},
+  {id:'c-coach',span:2, show:true},
 ];
 let layoutState = {
   layouts: [{name:'默认布局', builtin:true,
@@ -14717,7 +15119,11 @@ def main() -> int:
 
     _GZIP_ENABLED = not args.no_gzip
 
-    PAGE = build_page()
+    try:
+        upstream = _coach_upstream()
+    except ValueError as exc:
+        p.error(f"GT7_COACH_UPSTREAM 配置无效（{exc}）")
+    PAGE = build_page(bool(upstream))
 
     hist = Path(args.history).resolve()
     hist.mkdir(parents=True, exist_ok=True)
@@ -14743,6 +15149,7 @@ def main() -> int:
     #    挂在 Handler 类上是无效的（早期版本踩过，报
     #    "'ThreadingHTTPServer' object has no attribute 'history_dir'"）。
     srv.history_dir = str(hist)  # type: ignore[attr-defined]
+    srv.coach_upstream = upstream
     srv.allow_hosts = tuple(args.allow_host or ())  # type: ignore[attr-defined]
 
     print("=" * 62, flush=True)

@@ -1,4 +1,6 @@
 data/
+coach-data/
+.env
 .workbuddy/
 .github/
 site/

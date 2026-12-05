@@ -63,7 +63,7 @@ def _write_session(path, laps=2, frames_per_lap=1500, hz=60.0):
 
 class TestTrackPageAndConfirm:
     def test_仪表盘导航含赛道地图链接(self, dash):
-        assert '<a href="/tracks">赛道地图</a>' in dash.build_page()
+        assert '<a href="/tracks" aria-label="赛道库"' in dash.build_page()
 
     def test_赛道页面显示识别形状及可编辑状态(self, srv, dash):
         hist = Path(srv.history_dir)
@@ -150,7 +150,13 @@ class TestTrashView:
     def test_tracks_page路由在线返回页面(self, srv):
         status, body = _req(srv.server_address[1], "GET", "/tracks")
         assert status == 200
-        assert "赛道地图" in body
+        assert '<a href="/tracks" aria-label="赛道库" aria-current="page"' in body
+
+    def test_独立回收站路由(self, srv):
+        status, body = _req(srv.server_address[1], 'GET', '/trash')
+        assert status == 200
+        assert '<a href="/trash" aria-label="回收站" aria-current="page"' in body
+        assert 'id="trashList"' in body
 
 
 def test_trash_view_escapes_js_string(dash, tmp_path):

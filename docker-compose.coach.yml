@@ -1,0 +1,40 @@
+# Linux host networking, alongside docker-compose.yml.
+services:
+  gt7-dashboard:
+    environment:
+      GT7_COACH_UPSTREAM: http://127.0.0.1:8788
+
+  gt7-coach:
+    # Coach 499f688, including its offline voice pack (Linux amd64).
+    image: ${GT7_COACH_IMAGE:-ghcr.io/dc1024/gt7-coach@sha256:e0d41781a96fe578219c7102d2552aeac3be48aa7e4ed8eea074cf1dc2633456}
+    network_mode: host
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    environment:
+      TZ: Asia/Shanghai
+      GT7_COACH_LLM_KEY: ${GT7_COACH_LLM_KEY:-}
+      BREEZE_API_KEY: ${BREEZE_API_KEY:-}
+    volumes:
+      - ${GT7_COACH_DATA_DIR:-./coach-data}:/opt/gt7-coach/data
+    command:
+      - serve
+      - --dash
+      - http://127.0.0.1:8787
+      - --bind
+      - 127.0.0.1
+      - --port
+      - "8788"
+      - --cloud
+      - /opt/gt7-coach/data/cloud.json
+      - --ui-state
+      - /opt/gt7-coach/data/ui.json
+      - --ref-cache-dir
+      - /opt/gt7-coach/data/refcache
+      - --tts-provider
+      - breezeblue
+      - --tts-cache-dir
+      - /opt/gt7-coach/data/tts_cache
