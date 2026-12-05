@@ -10046,6 +10046,11 @@ _TTS_PAGE_BODY = """
   <section id="broadcast" class="card" aria-labelledby="broadcastTitle">
     <h2 id="broadcastTitle">播报内容</h2>
     <div id="broadcastGroups"></div>
+    <form id="coachLimits"><fieldset disabled><legend>播报频率与灵敏度</legend>
+      <label>每圈常规播报上限 <input name="quota" type="number" min="1" step="1" required></label>
+      <label>打滑阈值 <input name="slip" type="number" min="0.02" max="0.50" step="0.01" required></label>
+      <button class="tts-btn" type="submit">保存频率与阈值</button></fieldset>
+      <span role="status" id="limitsMsg"></span></form>
     <p class="tts-msg" id="broadcastMsg" role="status">正在读取播报设置…</p>
     <button class="tts-btn" id="broadcastReload" type="button">重读播报设置</button>
   </section>
@@ -10403,18 +10408,55 @@ _TTS_PAGE_JS = r"""
     }
   }
 
+  let limitsVersion = 0;
+  async function syncLimits(save){
+    const form = $('coachLimits'), fields = form.querySelector('fieldset');
+    const address = activeCoachUrl, version = ++limitsVersion;
+    const current = () => version === limitsVersion && address === activeCoachUrl;
+    const payload = {gate: {max_per_lap: form.elements.quota.valueAsNumber},
+                     rules: {slip_threshold: form.elements.slip.valueAsNumber}};
+    fields.disabled = true;
+    const reload = $('broadcastReload');
+    reload.disabled = true;
+    const msg = $('limitsMsg');
+    msg.textContent = save ? '正在保存…' : '正在读取…';
+    let savingError = '';
+    if (save) {
+      try {
+        await readCoachJson('/api/v1/coach/config', {method:'POST',
+          headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+      } catch (error) { savingError = '保存失败：' + error.message; }
+      if (!current()) return;
+    }
+    try {
+      const config = await readCoachJson('/api/v1/coach/config');
+      if (!current()) return;
+      form.elements.quota.value = config.gate.max_per_lap;
+      form.elements.slip.value = config.rules.slip_threshold;
+      fields.disabled = false;
+      msg.textContent = savingError || (save ? '已保存' : '');
+    } catch (error) {
+      if (current()) {
+        form.elements.quota.value = form.elements.slip.value = '';
+        msg.textContent = (savingError ? savingError + '。' : '') + '无法读取设置：' + error.message;
+      }
+    } finally {
+      if (current()) reload.disabled = false;
+    }
+  }
+  $('coachLimits').onsubmit = event => { event.preventDefault(); syncLimits(true); };
   function showVoiceSection(){
-    const output = location.hash === '#output';
+    const output = location.hash !== '#broadcast';
     $('output').hidden = !output;
     $('broadcast').hidden = output;
     document.querySelectorAll('.voice-sections a').forEach(link => {
       if (link.hash === (output ? '#output' : '#broadcast')) link.setAttribute('aria-current', 'location');
       else link.removeAttribute('aria-current');
     });
-    if (!output) syncBroadcast();
+    if (!output) { syncBroadcast(); syncLimits(false); }
   }
   $('broadcastGroups').addEventListener('change', event => syncBroadcast(event.target));
-  $('broadcastReload').onclick = () => syncBroadcast();
+  $('broadcastReload').onclick = () => { syncBroadcast(); syncLimits(false); };
   window.addEventListener('hashchange', showVoiceSection);
 
   function setOutputAvailable(available){
@@ -10606,6 +10648,7 @@ _TTS_PAGE_JS = r"""
     vpBuffers = {};
     formDirty = false;
     syncAddrUi();
+    if (!$('broadcast').hidden) syncLimits(false);
     loadTtsPage(true);
   };
   $('coachAddrReset').onclick = function(){
@@ -10614,6 +10657,7 @@ _TTS_PAGE_JS = r"""
     vpBuffers = {};
     formDirty = false;
     syncAddrUi();
+    if (!$('broadcast').hidden) syncLimits(false);
     loadTtsPage(true);
   };
 
