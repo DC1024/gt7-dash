@@ -44,9 +44,11 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import http.client
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import socket
@@ -4661,6 +4663,33 @@ except ImportError:                     # pragma: no cover - 裁剪部署兜底
 DEFAULT_PORT = 8787
 
 
+_COACH_PREFIX = "/api/v1/coach/"
+_COACH_ROUTES = {
+    "GET": {"state", "panel", "cloud", "config", "voicepack", "tts/config"},
+    "POST": {"panel", "cloud", "config", "tts/config", "tts/cache/clear", "tts"},
+}
+_COACH_AUDIO_ROUTE = re.compile(
+    r"(?:voicepack/clips/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\.(?:wav|mp3|ogg|opus)"
+    r"|tts/[0-9a-f]{16}\.(?:mp3|wav|opus|pcm))"
+)
+_COACH_RESPONSE_LIMIT = 8 * 1024 * 1024
+_COACH_TIMEOUT = 6.0
+
+
+def _coach_upstream():
+    """启动时只接受固定 HTTP(S) 源，浏览器请求不能指定目标。"""
+    raw = os.environ.get("GT7_COACH_UPSTREAM", "").strip()
+    if not raw:
+        return None
+    upstream = urlparse(raw)
+    if (upstream.scheme not in ("http", "https") or not upstream.hostname
+            or upstream.username is not None or upstream.path not in ("", "/")
+            or re.search(r"[?#;\\\x00-\x20\x7f]", raw)
+            or upstream.port == 0):
+        raise ValueError("GT7_COACH_UPSTREAM 需要 http(s)://主机[:端口]")
+    return upstream
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     server_version = "GT7Dashboard/" + APP_VERSION
 
@@ -4922,6 +4951,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
            浏览器对"非简单请求"会先发 OPTIONS，这里按方法区分：
            `Access-Control-Request-Method: POST` ⇒ 拒绝（回 403）。
         """
+        if self.path.startswith(_COACH_PREFIX):
+            self._send_json({"error": "教练网关仅限同源访问"}, 403)
+            return
         req_method = (self.headers.get("Access-Control-Request-Method") or "").upper()
         if req_method and req_method != "GET":
             self._send_json({"error": "跨站写入被拒绝"}, 403)
@@ -5027,6 +5059,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"error": "Host 不被允许",
                  "hint": "如通过域名访问，请启动时加 --allow-host 你的域名"}, 400)
             return
+        if self.path.startswith(_COACH_PREFIX):
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host", "").lower()
+            site = self.headers.get("Sec-Fetch-Site", "").lower()
+            # HTTPS 反向代理终结 TLS 时，由浏览器的 same-origin 元数据确认源。
+            origins = {"http://" + host}
+            if site == "same-origin":
+                origins.add("https://" + host)
+            if site not in ("", "same-origin", "none") or (origin and origin.lower() not in origins):
+                self.close_connection = self._body_consumed = True
+                self._reject_cross_site()
+                return
+            return self._coach_gateway()
         if not self._same_site():
             self._reject_cross_site()
             return
@@ -5040,6 +5085,81 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                  "detail": str(e)}, 500, cors=True)
             except Exception:
                 pass
+
+    def _coach_gateway(self) -> None:
+        upstream = getattr(self.server, "coach_upstream", None)
+        route = self.path.removeprefix(_COACH_PREFIX)
+        audio = self.command == "GET" and _COACH_AUDIO_ROUTE.fullmatch(route)
+        if not upstream or (route not in _COACH_ROUTES[self.command] and not audio):
+            self.close_connection = self._body_consumed = True
+            self._send_json({"error": "教练接口未启用或路径不受支持"}, 404)
+            return
+
+        body = None
+        headers = {}
+        lengths = self.headers.get_all("Content-Length", [])
+        length = lengths[0] if lengths else "0"
+        if (len(lengths) > 1 or self.headers.get_all("Transfer-Encoding")
+                or not re.fullmatch(r"[0-9]{1,10}", length)):
+            self.close_connection = self._body_consumed = True
+            self._send_json({"error": "请求体长度无效"}, 400)
+            return
+        size = int(length)
+        if size > self._MAX_DRAIN_BYTES or (self.command == "GET" and size):
+            self.close_connection = self._body_consumed = True
+            self._send_json({"error": "请求体超过限制"}, 413)
+            return
+        if self.command == "POST":
+            if self.headers.get_content_type() != "application/json":
+                self.close_connection = self._body_consumed = True
+                self._send_json({"error": "需要 application/json"}, 415)
+                return
+            self._body_consumed = True
+            self.connection.settimeout(_COACH_TIMEOUT)
+            try:
+                body = self.rfile.read(size)
+            except TimeoutError:
+                self.close_connection = True
+                self._send_json({"error": "请求体读取超时"}, 408)
+                return
+            finally:
+                self.connection.settimeout(self.timeout)
+            if len(body) != size:
+                self.close_connection = True
+                self._send_json({"error": "请求体不完整"}, 400)
+                return
+            headers["Content-Type"] = "application/json"
+
+        # 直连配置的主机。http.client 不跟随重定向，也不读取系统代理或凭据。
+        client = http.client.HTTPSConnection if upstream.scheme == "https" else http.client.HTTPConnection
+        conn = client(upstream.hostname, upstream.port, timeout=_COACH_TIMEOUT)
+        try:
+            conn.request(self.command, _COACH_PREFIX + route, body=body, headers=headers)
+            with conn.getresponse() as response:
+                ctype = response.getheader("Content-Type", "application/octet-stream")
+                if (response.status < 200 or 300 <= response.status < 400 or re.search(r"[\x00-\x1f\x7f]", ctype)
+                        or response.getheader("Content-Encoding", "identity") != "identity"
+                        or (response.length or 0) > _COACH_RESPONSE_LIMIT):
+                    self._send_json({"error": "教练响应不受支持"}, 502)
+                    return
+                expected = response.length
+                data = response.read(_COACH_RESPONSE_LIMIT + 1)
+                if len(data) > _COACH_RESPONSE_LIMIT or (expected is not None and len(data) != expected):
+                    self._send_json({"error": "教练响应长度无效"}, 502)
+                    return
+                status = response.status
+        except TimeoutError:
+            self._send_json({"error": "教练服务超时"}, 504)
+            return
+        except (OSError, http.client.HTTPException, ValueError):
+            self._send_json({"error": "教练服务连接失败"}, 502)
+            return
+        finally:
+            conn.close()
+        self._send_body(data, ctype, status, attach=True, extra=[
+            ("X-Content-Type-Options", "nosniff"),
+            ("Content-Security-Policy", "sandbox; default-src 'none'"),
+        ])
 
     def _do_post_impl(self) -> None:
         parsed = urlparse(self.path)
@@ -5600,6 +5720,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 {"error": "Host 不被允许",
                  "hint": "如通过域名访问，请启动时加 --allow-host 你的域名"}, 400)
             return
+        if self.path.startswith(_COACH_PREFIX):
+            return self._coach_gateway()
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
@@ -5658,7 +5780,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             elif path in ("/tts", "/tts-settings"):
                 # 语音 / TTS 独立设置页（读写教练服务端的 /api/v1/coach/tts/config）
-                self._send_html(build_tts_page())
+                self._send_html(build_tts_page(bool(getattr(self.server, "coach_upstream", None))))
 
             elif path == "/trash-view":
                 # 回收站场次的轻量查看页（判断要不要删除，不必先恢复）
@@ -6477,10 +6599,11 @@ ZOOM_HTML = r"""
 """
 
 
-def build_page() -> str:
+def build_page(coach_integrated: bool = False) -> str:
     # 用占位符替换而不是 f-string：整页 CSS/JS 里花括号上千个，
     # 转义一遍只会让人再也不敢改样式。
-    return HTML_PAGE.replace("/*THEME_CSS*/", THEME_CSS) \
+    return HTML_PAGE.replace("__COACH_INTEGRATED__", json.dumps(coach_integrated)) \
+                    .replace("/*THEME_CSS*/", THEME_CSS) \
                     .replace("/*THEME_BOOT_JS*/", THEME_BOOT_JS) \
                     .replace("/*ZOOM_CSS*/", ZOOM_CSS) \
                     .replace("/*ZOOM_JS*/", ZOOM_JS) \
@@ -9988,7 +10111,9 @@ _TTS_PAGE_JS = r"""
     }
     return url;
   }
+  const coachIntegrated = __COACH_INTEGRATED__;
   function defaultCoachUrl(){
+    if (coachIntegrated) return location.origin;
     if (!location.hostname) return 'http://127.0.0.1:8788';
     return location.protocol + '//' + location.hostname + ':8788';
   }
@@ -10027,6 +10152,7 @@ _TTS_PAGE_JS = r"""
   function syncAddrUi(){
     $('coachAddrInp').value = activeCoachUrl;
     const nativeLink = $('coachNativeLink');
+    nativeLink.hidden = coachIntegrated && activeCoachUrl === location.origin;
     nativeLink.href = activeCoachUrl + '/tts';
   }
 
@@ -10357,7 +10483,9 @@ _TTS_PAGE_JS = r"""
         sample = ['p/off_track', 'p/watch_brake'];
       }
       const baseRaw = m.clips_base_url || '/api/v1/coach/voicepack/clips';
-      const base = /^https?:\/\//i.test(baseRaw) ? baseRaw : (target + baseRaw);
+      const integrated = coachIntegrated && target === location.origin;
+      const base = integrated ? target + '/api/v1/coach/voicepack/clips'
+        : (/^https?:\/\//i.test(baseRaw) ? baseRaw : (target + baseRaw));
       return Promise.all(sample.map(function(tok){
         if (vpBuffers[tok]) return vpBuffers[tok];
         const info = m.clips[tok];
@@ -10465,9 +10593,9 @@ _TTS_PAGE_JS = r"""
 """
 
 
-def build_tts_page() -> str:
-    """语音 / TTS 独立设置页：复用仪表盘主题外壳，直连教练服务端的 /tts/config。"""
-    return _page_shell("语音 / TTS 设置", _TTS_PAGE_CSS + _TTS_PAGE_BODY + _TTS_PAGE_JS)
+def build_tts_page(coach_integrated: bool = False) -> str:
+    js = _TTS_PAGE_JS.replace("__COACH_INTEGRATED__", json.dumps(coach_integrated))
+    return _page_shell("语音 / TTS 设置", _TTS_PAGE_CSS + _TTS_PAGE_BODY + js)
 
 
 def build_tracks_page(hist: Path) -> str:
@@ -13251,6 +13379,7 @@ function coachAcceptUrl(raw){
   return url;
 }
 
+const coachIntegrated = __COACH_INTEGRATED__;
 let coachUrl = (function(){
   const q = new URLSearchParams(location.search).get('coach');
   if (q) {
@@ -13264,10 +13393,10 @@ let coachUrl = (function(){
   }
   try {
     const v = localStorage.getItem(COACH_KEY);
-    // 🔴 localStorage 里的值也要过一遍：它是**上次**写进去的，
-    //    而"上次"可能是旧版本（当时没有白名单）留下的跨源地址。
+    // 旧版本保存的地址也要重新校验。
     if (v) { const ok = coachAcceptUrl(v); if (ok) return ok; }
   } catch (e) { /* 隐私模式下 localStorage 会抛，忽略 */ }
+  if (coachIntegrated) return location.origin;
   if (!location.hostname) return 'http://127.0.0.1:8788';
   return location.protocol + '//' + location.hostname + ':8788';
 })();
@@ -13366,7 +13495,8 @@ function coachVpLoadClip(tok){
     return Promise.resolve(null);
   }
   const file = coachVpManifest.clips[tok].file;
-  const base = coachVpManifest.clips_base_url || '/api/v1/coach/voicepack/clips';
+  const base = (coachIntegrated && coachUrl === location.origin ? '' : coachVpManifest.clips_base_url)
+    || '/api/v1/coach/voicepack/clips';
   const targetUrl = coachUrl;
   const p = fetch(targetUrl + base + '/' + encodeURIComponent(file))
     .then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); })
@@ -13462,6 +13592,13 @@ function coachPlayAudioUrl(url, fallbackFn){
     if (fallbackFn) fallbackFn();
   };
   try {
+    if (coachIntegrated && coachUrl === location.origin) {
+      const path = new URL(url, location.origin).pathname;
+      if (!/^\/api\/v1\/coach\/tts\/[0-9a-f]{16}\.(?:mp3|wav|opus|pcm)$/.test(path)) {
+        fail(); return false;
+      }
+      url = path;
+    }
     const full = /^https?:\/\//i.test(url) ? url
       : (coachUrl + (url.charAt(0) === '/' ? url : '/' + url));
     if (coachAudioEl) {
@@ -14721,7 +14858,11 @@ def main() -> int:
 
     _GZIP_ENABLED = not args.no_gzip
 
-    PAGE = build_page()
+    try:
+        upstream = _coach_upstream()
+    except ValueError as exc:
+        p.error(f"GT7_COACH_UPSTREAM 配置无效（{exc}）")
+    PAGE = build_page(bool(upstream))
 
     hist = Path(args.history).resolve()
     hist.mkdir(parents=True, exist_ok=True)
@@ -14747,6 +14888,7 @@ def main() -> int:
     #    挂在 Handler 类上是无效的（早期版本踩过，报
     #    "'ThreadingHTTPServer' object has no attribute 'history_dir'"）。
     srv.history_dir = str(hist)  # type: ignore[attr-defined]
+    srv.coach_upstream = upstream
     srv.allow_hosts = tuple(args.allow_host or ())  # type: ignore[attr-defined]
 
     print("=" * 62, flush=True)
