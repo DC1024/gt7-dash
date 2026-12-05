@@ -84,7 +84,7 @@ def test_allowed_routes_preserve_bytes_and_isolate_headers(gateway, method, rout
 
 def test_routes_rejected_before_contact(gateway):
     dashboard, _, calls = gateway
-    for method, route in [('POST', 'state'), ('GET', 'tts'), ('GET', 'state?coach=other'),
+    for method, route in [('POST', 'state'), ('POST', 'health'), ('GET', 'state?coach=other'),
                           ('GET', 'state;param'), ('GET', 'tts/cache/clear'),
                           ('GET', 'tts/short.mp3'), ('GET', 'voicepack/clips/file.html'),
                           ('GET', 'voicepack/clips/%2e%2e%2fclip.wav'),

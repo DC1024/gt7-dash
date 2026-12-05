@@ -4665,7 +4665,7 @@ DEFAULT_PORT = 8787
 
 _COACH_PREFIX = "/api/v1/coach/"
 _COACH_ROUTES = {
-    "GET": {"state", "panel", "cloud", "config", "voicepack", "tts/config"},
+    "GET": {"state", "health", "say", "history", "panel", "cloud", "config", "voicepack", "tts", "tts/config"},
     "POST": {"panel", "cloud", "config", "tts/config", "tts/cache/clear", "tts"},
 }
 _COACH_AUDIO_ROUTE = re.compile(
