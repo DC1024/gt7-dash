@@ -6,9 +6,18 @@
 
 ## v1.10.3
 
+### 新增
+- add optional pinned Coach service with isolated data（`deploy`）
+- integrate transport for the unified Coach dashboard
+- integrate ui for the unified Coach dashboard
+- integrate live-layout for the unified Coach dashboard
+- build optional pinned offline Coach companion and verify frozen audio（`windows`）
 ### 修复
 - 主动心跳收到遥测时报告成功并返回零（`diagnose`）
 - 归档与回收站保留天数拒绝布尔值并保留原设置（`settings`）
+- expose health and readback endpoints for deployment checks（`coach`）
+### 文档
+- describe unified Coach endpoints and polling semantics（`api`）
 ### 工程
 - 准备 v1.10.3 补丁版本（`release`）
 
