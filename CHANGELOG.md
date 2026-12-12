@@ -25,6 +25,7 @@
 - 准备 v1.10.3 补丁版本（`release`）
 ### 工程
 - add Go decryptor checks, Docker smoke test, Dependabot, and Node 24 actions
+- upgrade workflow actions and switch dependabot prefix to deps
 
 ## v1.10.2
 
