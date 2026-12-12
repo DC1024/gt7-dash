@@ -12,6 +12,7 @@ on:
     # 只监听 branches 等于「发版那次代码没被测过」。
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
   workflow_call:
     # 把通过数透出去，让 Release 正文里的「全量 N passed」不再是手写的
     # 常量（那个 373 就是这么烂掉的：用例涨到 400+ 之后正文还写 373）。
@@ -19,10 +20,20 @@ on:
       passed:
         description: 本次通过的用例数
         value: ${{ jobs.pytest.outputs.passed }}
+  schedule:
+    - cron: '0 6 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   pytest:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     outputs:
       # 注意：outputs 里的表达式要用 `jobs.<job_id>.outputs`，
       # 不是 `steps.<id>.outputs` —— 后者只在同 job 内可见。
@@ -32,11 +43,11 @@ jobs:
       #    CHANGELOG 一致性检查要读完整历史与全部 tag，浅克隆下会报
       #    「这些 tag 在 CHANGELOG 里没有段落：['v1.4.2']」——
       #    而本地明明是对的。这个坑第一次上 CI 就踩了。
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -70,7 +81,7 @@ jobs:
 
       - name: 上传覆盖率报告
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-xml
           path: coverage.xml
@@ -94,12 +105,13 @@ jobs:
   # 从未定义的 esc()，回收站非空时整张表渲染不出来。
   js-lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: 安装前端 lint 依赖
@@ -108,3 +120,54 @@ jobs:
         run: python tools/lint_inline_js.py _lint_js
       - name: eslint（no-undef 等）
         run: npx eslint _lint_js
+
+  go-decrypt:
+    name: Go Decryptor (vet, race, selftest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: gt7-decrypt/go.mod
+          cache-dependency-path: gt7-decrypt/go.sum
+
+      - name: Vet, test, build & selftest
+        working-directory: gt7-decrypt
+        run: |
+          go vet ./...
+          go test -race ./...
+          go build -trimpath -ldflags "-s -w -X main.version=ci-test" -o /tmp/gt7-decrypt .
+          /tmp/gt7-decrypt -selftest
+          /tmp/gt7-decrypt -version | grep -Fq "ci-test"
+
+  docker-smoke:
+    name: Docker Build & Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build image and verify baked version & dashboard health
+        run: |
+          V=$(python3 -c 'from gt7_version import __version__; print(__version__)')
+          docker build --build-arg VERSION="$V" -t gt7-dash:ci .
+          docker run --rm --entrypoint /app/gt7-decrypt gt7-dash:ci -version | grep -Fq "$V"
+          docker run -d --name gt7-dash-ci -p 18787:8787 gt7-dash:ci \
+            python gt7-dashboard.py --port 8787 --bind 0.0.0.0 --history /data --status /data/status.json
+          trap 'docker rm -f gt7-dash-ci 2>/dev/null || true' EXIT
+          ready=0
+          for i in $(seq 1 30); do
+            if body=$(curl -fsS http://127.0.0.1:18787/api/health 2>/dev/null); then
+              echo "Health OK: $body"
+              echo "$body" | grep -Fq "$V"
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs gt7-dash-ci || true
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18787/ | grep -qi "<html"
