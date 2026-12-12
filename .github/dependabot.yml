@@ -8,7 +8,7 @@ updates:
       day: monday
     open-pull-requests-limit: 5
     commit-message:
-      prefix: ci
+      prefix: deps
     groups:
       actions-minor:
         patterns: ["*"]
@@ -26,6 +26,9 @@ updates:
       go-minor:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: npm
     directory: /
@@ -39,6 +42,9 @@ updates:
       npm-minor:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: docker
     directory: /
@@ -48,3 +54,6 @@ updates:
     open-pull-requests-limit: 5
     commit-message:
       prefix: deps
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
