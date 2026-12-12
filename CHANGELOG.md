@@ -18,10 +18,13 @@
 - 归档与回收站保留天数拒绝布尔值并保留原设置（`settings`）
 - expose health and readback endpoints for deployment checks（`coach`）
 - ignore synthetic merge commits in PR checks（`changelog`）
+- declare ARG VERSION inside gobuild stage（`docker`）
 ### 文档
 - describe unified Coach endpoints and polling semantics（`api`）
 ### 工程
 - 准备 v1.10.3 补丁版本（`release`）
+### 工程
+- add Go decryptor checks, Docker smoke test, Dependabot, and Node 24 actions
 
 ## v1.10.2
 
