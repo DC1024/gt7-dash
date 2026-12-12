@@ -56,6 +56,7 @@ WORKDIR /src
 COPY gt7-decrypt/go.mod gt7-decrypt/go.sum ./
 RUN go mod download
 COPY gt7-decrypt/main.go ./
+ARG VERSION=dev
 # -trimpath 去掉本机路径；-s -w 去符号表；-X main.version 烧版本号
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
     go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" \
