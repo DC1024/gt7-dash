@@ -142,7 +142,7 @@ jobs:
           }
 
       - name: 上传构建产物（手动触发时留档）
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: gt7-dash-windows-x64
           path: gt7-dash-windows-x64.zip
