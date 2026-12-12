@@ -28,7 +28,7 @@ jobs:
     steps:
       # 🔴 发行说明由 tools/gen_changelog.py 按 tag 区间生成，
       #    需要完整历史与全部 tag —— 浅克隆下会生成空段落。
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
