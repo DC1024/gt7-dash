@@ -6,7 +6,7 @@
     "lint:js": "python tools/lint_inline_js.py _lint_js && eslint _lint_js"
   },
   "devDependencies": {
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "globals": "^17.15.0"
   }
 }
