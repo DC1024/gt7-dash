@@ -59,8 +59,10 @@ class TestListSessionsTrack:
 
 def test_session_track_调用不崩(dash, sess):
     """识别链路（指纹 + 落库）在移除缩略图后仍然工作，且不抛异常。"""
+    import gt7_storage as storage
+    storage.register_legacy(sess.parent, sess)
     res = dash.session_track(sess)
-    assert isinstance(res, dict), "session_track 应返回 dict"
+    assert res["track_id"] == 1
 
 
 def test_后台补不并发重复启动(dash, tmp_path):

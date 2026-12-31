@@ -60,6 +60,23 @@ services:
     container_name: gt7-dashboard
     network_mode: host
     restart: unless-stopped
+    # 仅检查本服务。直连回环地址，不使用代理、不跟随重定向，也不要求 PS5 在线。
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import http.client, json, sys
+          conn = http.client.HTTPConnection("127.0.0.1", 8787, timeout=2)
+          conn.request("GET", "/api/health")
+          response = conn.getresponse()
+          data = json.load(response) if response.status == 200 else None
+          sys.exit(0 if isinstance(data, dict) and data.get("ok") is True else 1)
+      interval: 60s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
     # 🔴 日志轮转（G7）：不设上限的话，json-file 驱动会把 stdout 一直写到
     #    磁盘满 —— recorder 是 7×24 常驻、还带 --verbose，一天几 MB，
     #    几个月就能吃掉几十 GB（服务器实测有过 78% 占用）。

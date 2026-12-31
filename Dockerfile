@@ -83,7 +83,7 @@ RUN if [ "$SKIP_APT" = "1" ]; then \
 WORKDIR /app
 
 # 先拷代码再设权限，利于利用构建缓存
-COPY gt7-recorder.py gt7-dashboard.py gt7analysis.py gt7_version.py gt7-event-detector.py ./
+COPY gt7-recorder.py gt7-dashboard.py gt7analysis.py gt7_version.py gt7-event-detector.py gt7_storage.py gt7_maintenance.py gt7_laps.py ./
 
 # —— Salsa20 解密器 ——
 # 🔴 这是必需的：GT7 真机发的包 100% 是 Salsa20 加密的。
@@ -128,7 +128,7 @@ USER gt7
 # 120 秒阈值 vs 20 秒 touch 间隔：留 6 倍余量，避免磁盘抖动造成假红。
 HEALTHCHECK --interval=60s --timeout=5s --start-period=30s --retries=3 \
     CMD python -c "import os,sys,time; p='/data/status.json'; \
-        sys.exit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<120 else 1)"
+        sys.exit(0 if os.path.isfile(p) and 0<=time.time()-os.path.getmtime(p)<120 else 1)"
 
 # 说明：真正的端口在 compose 里由 host 网络直接占用，这里仅作文档
 EXPOSE 33739/udp
@@ -137,4 +137,4 @@ EXPOSE 33740/udp
 EXPOSE 8787/tcp
 
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["python", "gt7-recorder.py", "--output", "/data", "--verbose"]
+CMD ["python", "gt7-recorder.py", "--output", "/data", "--status-file", "/data/status.json", "--verbose"]

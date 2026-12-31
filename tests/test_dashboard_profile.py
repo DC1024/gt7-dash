@@ -147,9 +147,23 @@ class TestRouteWiring:
         start = src.index('elif path.endswith("/profile"):')
         assert "session_profile(" in src[start:start + 900]
 
-    def test_session_list_exposes_live_flag(self, src):
-        """消费方靠 `live` 挑当前那场；没有它只能靠 modified 猜，猜错是静默错。"""
-        assert '"live": bool(live and (now - stat.st_mtime) < 20.0),' in src
+    def test_session_list_exposes_live_flag(self, dash, tmp_path, make_recorder, dec, monkeypatch):
+        """用真实录制的开头与结束状态核对 live，目录中同时有历史文件。"""
+        import time
+        from packets import build_packet
+        status = tmp_path / "custom.json"
+        monkeypatch.setattr(dash, "HUB", dash.TelemetryHub(status), raising=False)
+        r = make_recorder(output=str(tmp_path), status_file=str(status))
+        now = time.time()
+        _other = tmp_path / "past.jsonl"
+        _other.write_text('{}\n{"lap":1,"t":1}\n', encoding="utf-8")
+        r._handle_sample(dec.decode(build_packet(x=42), now), "127.0.0.1", now)
+        try:
+            rows = dash.list_sessions(tmp_path)
+            assert [s["file"] for s in rows if s["live"]] == [r.writer.path.name]
+        finally:
+            r._end_session()
+        assert not any(s["live"] for s in dash.list_sessions(tmp_path))
 
 
 class TestInProgressLapExcluded:
@@ -178,25 +192,27 @@ class TestInProgressLapExcluded:
         path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         return path
 
+    @pytest.fixture(autouse=True)
+    def _use_local_status(self, dash, tmp_path, monkeypatch):
+        monkeypatch.setattr(dash, "HUB", dash.TelemetryHub(tmp_path / "status.json"), raising=False)
+
     @staticmethod
-    def _mark_recording(history_dir: Path, on: bool = True) -> None:
+    def _mark_recording(history_dir: Path, on: bool = True, filename=None) -> None:
         import time as _t
         (history_dir / "status.json").write_text(json.dumps({
             "t": _t.time() if on else 0.0, "recording": on,
-            "frame": {"t": 0.0},
+            "frame": {"t": 0.0}, "file": filename,
         }), encoding="utf-8")
 
-    def test_partial_lap_would_win_without_the_guard(self, dash, tmp_path):
-        """先证明这个坑真的存在：不排除进行中的圈时，它会当选。
-
-        没有这条断言，将来有人删掉排除逻辑，测试也照样绿 —— 那就白测了。
-        """
+    def test_partial_lap_is_readable_but_not_the_default(self, dash, tmp_path):
+        """两圈中更短的残圈仍能显式读出，不能靠它的短跨度赢得默认参考。"""
         sess = self._write(tmp_path / "s.jsonl", laps=1, partial_last=0.35)
-        d = dash.session_profile(sess, lap_no=None)
+        d = dash.session_profile(sess, lap_no=2)
         assert "error" not in d, d
-        # 半圈被当成"最快圈"，圈长明显短于整圈
         assert d["lap"] == 2, d
         assert d["length_m"] < 2 * 3.14159 * 600 * 0.6
+        assert dash.session_profile(sess)["lap"] == 1
+        assert dash.analyze_session(sess)["laps"][1]["reason"] == "incomplete_distance"
 
     def test_recording_excludes_in_progress_lap(self, dash, tmp_path):
         sess = self._write(tmp_path / "s.jsonl", laps=2, partial_last=0.35)
@@ -254,6 +270,7 @@ class TestInProgressLapExcluded:
 
         # 已经跑完一圈 → 发出去的那份是跑完的，标记必须为假
         done = self._write(tmp_path / "t.jsonl", laps=2, partial_last=0.2)
+        self._mark_recording(tmp_path, True, done.name)
         d2 = dash.session_profile(done, lap_no=None)
         assert "error" not in d2, d2
         assert d2["lap"] in (1, 2) and d2["meta"]["in_progress"] is False

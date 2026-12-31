@@ -2,6 +2,8 @@
 import json
 import time
 
+import gt7_storage as storage
+
 
 def _write_session(path, frames):
     path.write_text(
@@ -31,6 +33,12 @@ def test_anomalous_auto_trashed(dash, tmp_path):
     _write_session(d / "20260101_120000_unknown.jsonl", _anomalous_frames())
     _write_session(d / "20260101_120001_spa.jsonl", _normal_frames())
 
+    for path in d.glob("*.jsonl"):
+        storage.register_legacy(d, path)
+    preview = dash.list_sessions(d)
+    assert [s["file"] for s in preview if s["auto_trash_candidate"]] == [
+        "20260101_120000_unknown.jsonl"]
+    storage.update_settings(d, {"auto_trash_enabled": True})
     sess = dash.list_sessions(d)
     names = {s["file"] for s in sess}
 
@@ -46,6 +54,7 @@ def test_anomalous_auto_trashed(dash, tmp_path):
 def test_live_recording_not_trashed(dash, tmp_path):
     d = tmp_path
     _write_session(d / "20260101_120000_unknown.jsonl", _anomalous_frames())
+    storage.update_settings(d, {"auto_trash_enabled": True})
     # 正在录制，且状态文件新鲜 → list_sessions 应保护这个活场
     (d / "status.json").write_text(
         json.dumps({"recording": True, "t": time.time()}), encoding="utf-8")

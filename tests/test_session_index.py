@@ -43,6 +43,7 @@ class TestIndexHit:
         def boom(*a, **kw):
             raise AssertionError("命中索引后不该再打开文件")
         monkeypatch.setattr(dash, "open_session", boom)
+        monkeypatch.setattr(dash.storage, "scan_session", boom)
         assert dash._best_lap_of(f) == 23.5
 
     def test_索引文件真的写出来了(self, dash, tmp_path):
@@ -70,6 +71,7 @@ class TestIndexHit:
         def boom(*a, **kw):
             raise AssertionError("有磁盘索引却仍去解析文件")
         monkeypatch.setattr(dash, "open_session", boom)
+        monkeypatch.setattr(dash.storage, "scan_session", boom)
         assert dash._best_lap_of(f) == 23.5
 
 
@@ -134,6 +136,7 @@ class TestWarm:
         def boom(*a, **kw):
             raise AssertionError("预热之后仍在解析文件")
         monkeypatch.setattr(dash, "open_session", boom)
+        monkeypatch.setattr(dash.storage, "scan_session", boom)
         for p in dash.glob_sessions(tmp_path):
             assert dash._best_lap_of(p) is not None
 

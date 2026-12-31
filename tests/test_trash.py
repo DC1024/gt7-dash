@@ -1,21 +1,25 @@
 """回收站自动清理：只删超期文件，retention=0 时永不清理。"""
-import os
+import gzip
 import time
+from unittest.mock import patch
 
-from packets import build_packet
+import gt7_storage as storage
+
+
+def _trashed(root, name, age):
+    f = root / name
+    raw = b'{"session_id":"old"}\n{"lap":1,"t":10}\n'
+    f.write_bytes(gzip.compress(raw) if name.endswith(".gz") else raw)
+    storage.register_legacy(root, f)
+    with patch.object(storage.time, "time", return_value=time.time() - age * 86400):
+        state = storage.commit_change(storage.plan_change(root, f, "trash"))
+    return state.path(root)
 
 
 def test_trash_cleanup_removes_only_expired(rec, make_recorder, tmp_path):
     r = make_recorder(output=str(tmp_path), trash_retention_days=30)
-    trash = tmp_path / "_trash"
-    trash.mkdir()
-    old = trash / "old_session.jsonl"
-    old.write_text("{}")
-    recent = trash / "recent_session.jsonl"
-    recent.write_text("{}")
-    # 把 old 的 mtime 拨到 31 天前
-    old_t = time.time() - 31 * 86400
-    os.utime(old, (old_t, old_t))
+    old = _trashed(tmp_path, "old_session.jsonl", 31)
+    recent = _trashed(tmp_path, "recent_session.jsonl", 1)
 
     removed = r._cleanup_trash()
 
@@ -32,17 +36,9 @@ def test_trash_cleanup_removes_expired_archived_gz(rec, make_recorder, tmp_path)
     _trash 会无限增长（只有手动 purge 能清）。
     """
     r = make_recorder(output=str(tmp_path), trash_retention_days=30)
-    trash = tmp_path / "_trash"
-    trash.mkdir()
-    old_plain = trash / "old_plain.jsonl"
-    old_plain.write_text("{}")
-    old_gz = trash / "old_archived.jsonl.gz"
-    old_gz.write_bytes(b"\x1f\x8b\x08\x00")
-    recent_gz = trash / "recent_archived.jsonl.gz"
-    recent_gz.write_bytes(b"\x1f\x8b\x08\x00")
-    old_t = time.time() - 31 * 86400
-    for f in (old_plain, old_gz):
-        os.utime(f, (old_t, old_t))
+    old_plain = _trashed(tmp_path, "old_plain.jsonl", 31)
+    old_gz = _trashed(tmp_path, "old_archived.jsonl.gz", 31)
+    recent_gz = _trashed(tmp_path, "recent_archived.jsonl.gz", 1)
 
     removed = r._cleanup_trash()
 
@@ -54,12 +50,7 @@ def test_trash_cleanup_removes_expired_archived_gz(rec, make_recorder, tmp_path)
 
 def test_trash_retention_zero_disables(rec, make_recorder, tmp_path):
     r = make_recorder(output=str(tmp_path), trash_retention_days=0)
-    trash = tmp_path / "_trash"
-    trash.mkdir()
-    f = trash / "ancient.jsonl"
-    f.write_text("{}")
-    old_t = time.time() - 365 * 86400
-    os.utime(f, (old_t, old_t))
+    f = _trashed(tmp_path, "ancient.jsonl", 365)
 
     assert r._cleanup_trash() == 0, "retention=0 应完全不清理"
     assert f.exists()
@@ -70,9 +61,17 @@ def test_trash_missing_dir_no_error(rec, make_recorder, tmp_path):
     assert r._cleanup_trash() == 0, "目录不存在应安静返回 0"
 
 
-def test_recorder_daily_routine_ends_session_still_works(rec, dec, make_recorder):
+def test_recorder_daily_routine_ends_session_still_works(rec, tmp_path, make_recorder):
     """清理逻辑加入后，正常的录制/切分流程不受影响（回归保护）。"""
-    r = make_recorder(output=str(make_recorder.__name__), trash_retention_days=30)
+    r = make_recorder(output=str(tmp_path), trash_retention_days=30)
+    old = _trashed(tmp_path, "old.jsonl", 31)
+    r._handle_sample(rec.TelemetrySample(t=1, seq=1, speed_kph=120, lap=1), "127.0.0.1", 1)
+    path = r.writer.path
+    assert r._cleanup_trash() == 1 and not old.exists()
+    assert storage.inspect_session(tmp_path, path).phase == "OPEN"
+    r._end_session()
+    assert storage.inspect_session(tmp_path, path).phase == "CLOSED"
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
 def test_trash_retention_from_settings_file(rec, make_recorder, tmp_path):
@@ -80,12 +79,7 @@ def test_trash_retention_from_settings_file(rec, make_recorder, tmp_path):
     r = make_recorder(output=str(tmp_path), trash_retention_days=30)
     (tmp_path / "settings.json").write_text('{"trash_retention_days": 1}',
                                             encoding="utf-8")
-    trash = tmp_path / "_trash"
-    trash.mkdir()
-    f = trash / "old.jsonl"
-    f.write_text("{}")
-    t2 = time.time() - 2 * 86400          # 2 天前：超 1 天保留期，未超 30 天
-    os.utime(f, (t2, t2))
+    f = _trashed(tmp_path, "old.jsonl", 2)
 
     assert r._cleanup_trash() == 1, "settings.json 的保留期应覆盖命令行默认"
     assert not f.exists()
@@ -95,10 +89,5 @@ def test_trash_settings_invalid_falls_back(rec, make_recorder, tmp_path):
     r = make_recorder(output=str(tmp_path), trash_retention_days=30)
     (tmp_path / "settings.json").write_text('{"trash_retention_days": "abc"}',
                                             encoding="utf-8")
-    trash = tmp_path / "_trash"
-    trash.mkdir()
-    f = trash / "old.jsonl"
-    f.write_text("{}")
-    t2 = time.time() - 31 * 86400
-    os.utime(f, (t2, t2))
+    _trashed(tmp_path, "old.jsonl", 31)
     assert r._cleanup_trash() == 1, "非法设置值应回退到命令行参数（30 天）"

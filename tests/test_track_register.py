@@ -12,6 +12,8 @@ from pathlib import Path
 
 import pytest
 
+import gt7_storage as storage
+
 
 @pytest.fixture(scope="module")
 def srv(dash, tmp_path_factory):
@@ -52,6 +54,7 @@ def _write_session(path, laps=3, frames_per_lap=1500, hz=60.0, base_t=1000.0,
             lines.append(json.dumps(row, ensure_ascii=False))
             t += 1 / hz
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    storage.register_legacy(path.parent, path)
     return path
 
 

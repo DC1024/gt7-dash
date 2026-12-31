@@ -55,7 +55,7 @@ jobs:
         run: pip install pytest pytest-cov ruff
 
       # ---------------------------------------------------------------- G1
-      # lint 门禁。规则集在 ruff.toml 里（只开 E9/F7，零误报的那两组），
+      # lint 门禁。规则集在 ruff.toml 里（E9、F7、F821）。
       # 这里**故意不写 --select**：本地 `ruff check` 与 CI 必须完全一致，
       # 规则散在 YAML 里就会两边打架。
       - name: ruff（语法错误 / 一定跑不通的写法）
@@ -71,6 +71,9 @@ jobs:
           pytest -q \
             --cov=gt7analysis \
             --cov=gt7_version \
+            --cov=gt7_laps \
+            --cov=gt7_storage \
+            --cov=gt7_maintenance \
             --cov-report=term-missing \
             --cov-report=xml \
             2>&1 | tee /tmp/pytest.log
@@ -171,3 +174,6 @@ jobs:
             exit 1
           fi
           curl -fsS http://127.0.0.1:18787/ | grep -qi "<html"
+
+      - name: Verify independent recorder and dashboard health
+        run: python3 tools/check_container_health.py gt7-dash:ci

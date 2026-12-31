@@ -11,6 +11,8 @@ import time
 
 import pytest
 
+import gt7_storage as storage
+
 HEADER = {"session_id": "abcdef01", "circuit": "test", "car": 1302,
           "powertrain": "fuel", "started_at": 1000.0}
 
@@ -70,6 +72,10 @@ class TestNames:
 
 
 class TestArchiveRoundtrip:
+    @pytest.fixture(autouse=True)
+    def _register(self, sess):
+        storage.register_legacy(sess.parent, sess)
+
     def test_压缩后原件消失且体积变小(self, dash, sess):
         before = sess.stat().st_size
         assert dash.archive_session(sess) is True
@@ -122,27 +128,30 @@ class TestSweep:
     def test_老场次会被归档(self, dash, sess, tmp_path):
         old = time.time() - 40 * 86400
         os.utime(sess, (old, old))
+        storage.register_legacy(tmp_path, sess)
         assert dash.sweep_archive(tmp_path, 30) == 1
         assert not sess.exists()
         assert (tmp_path / (sess.name + ".gz")).exists()
 
     def test_正在录制的场次不动(self, dash, sess, tmp_path):
-        """live 且近 20s 内还写过 = 记录器正在往里追加，绝不能压。
-
-        压出来是半截，而且归档会删掉原文件——记录器接着就写进一个不存在的
-        文件里，这一场直接没了。
-        """
-        now = time.time()
-        os.utime(sess, (now - 5, now - 5))
-        assert dash.sweep_archive(tmp_path, 0.0000001, live=True) == 0
-        assert sess.exists(), "活场被归档了"
-        # 同样的文件、但不在录制中 → 该压就压
-        assert dash.sweep_archive(tmp_path, 0.0000001, live=False) == 1
-        assert not sess.exists()
+        """没有状态文件时也不能压缩仍在追加的旧文件。"""
+        with storage.writer_lock(tmp_path):
+            state, stream = storage.begin_recording(tmp_path, "live", HEADER)
+            path = state.path(tmp_path)
+            stream.writelines(sess.read_text(encoding="utf-8").splitlines(True)[1:])
+            old = time.time() - 40 * 86400
+            os.utime(path, (old, old))
+            assert dash.sweep_archive(tmp_path, 30) == 0
+            assert path.exists()
+            storage.seal_recording(tmp_path, state, stream)
+        assert dash.sweep_archive(tmp_path, 30) == 1
+        assert not path.exists()
+        assert path.with_name(path.name + ".gz").exists()
 
     def test_glob_同时看到两种后缀(self, dash, tmp_path):
         _write_session(tmp_path / "a_1_x_aa.jsonl")
         _write_session(tmp_path / "b_2_x_bb.jsonl")
-        dash.archive_session(tmp_path / "b_2_x_bb.jsonl")
+        storage.register_legacy(tmp_path, tmp_path / "b_2_x_bb.jsonl")
+        assert dash.archive_session(tmp_path / "b_2_x_bb.jsonl")
         names = [f.name for f in dash.glob_sessions(tmp_path)]
         assert names == ["b_2_x_bb.jsonl.gz", "a_1_x_aa.jsonl"]

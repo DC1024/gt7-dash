@@ -70,6 +70,10 @@ def test_shared_paragraph_identical(embedded, doc_file, name, start, end):
     assert a == b, f"「{name}」两份文档不一致"
 
 
+def test_full_api_document_matches_served_copy(embedded, doc_file):
+    assert embedded == doc_file
+
+
 def test_raceline_row_in_both_tables(embedded, doc_file):
     row = ("| `GET /api/v1/sessions/<文件名>/raceline?lap=N` | 第 N 圈的**行车轨迹**"
            "（踏板 + G 力两套着色通道）；`lap` 缺省 = 最快圈 |")
@@ -85,8 +89,8 @@ def test_new_analysis_rows_in_both_tables(embedded, doc_file):
         ("| `GET /api/v1/sessions/<文件名>/slip?max_points=120` | **轮胎滑移**："
          "空转 / 抱死检测；每圈曲线最多 `max_points` 点 |"),
         ("| `GET /api/v1/sessions/<文件名>/deviation?ref_lap=&cmp_lap=&step=5` | "
-         "**走线偏差**：本圈相对参考圈的逐米横向偏移热力图；`ref_lap` 缺省 = 最快圈，"
-         "`cmp_lap` 缺省 = 最后一圈 |"),
+         "**走线偏差**：本圈相对参考圈的逐米横向偏移热力图；"
+         "默认用最快完整圈与其余完整圈中最后一圈比较 |"),
     ]
     for row in rows:
         assert row in embedded, f"内嵌文档缺表格行：{row}"

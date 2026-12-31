@@ -17,6 +17,8 @@ from pathlib import Path
 
 import pytest
 
+import gt7_storage as storage
+
 
 # ---------- 合成数据 ----------
 
@@ -88,6 +90,8 @@ class TestHalfLapSelfHeal:
         f2 = d / "20260101_130000_unknown.jsonl"
         _write_session(f1, _circle_frames())
         _write_session(f2, _circle_frames(t0=500.0, full=False))
+        storage.register_legacy(d, f1)
+        storage.register_legacy(d, f2)
 
         r1 = dash.session_track(f1)
         real_tid = r1["track_id"]
@@ -101,7 +105,16 @@ class TestHalfLapSelfHeal:
         assert fake["ref_len_m"] < real["ref_len_m"] * 0.5, \
             "假赛道圈长应约为真赛道的 1/4"
 
+        # 在独立目录复现旧库带有半圈映射、实际录制已经完成的迁移。
+        # 已登记的半圈原件不能再被原地改写。
+        d = tmp_path / "migrated"
+        d.mkdir()
+        dash.save_tracks(d, lib)
+        f1, f2 = d / f1.name, d / f2.name
+        _write_session(f1, _circle_frames())
         _grow_file(f2, _circle_frames(t0=500.0, full=True))
+        storage.register_legacy(d, f1)
+        storage.register_legacy(d, f2)
         r2b = dash.session_track(f2)
         assert r2b["track_id"] == real_tid, "跑完后的指纹应命中真赛道"
 
@@ -118,6 +131,7 @@ class TestHalfLapSelfHeal:
         d = tmp_path
         f = d / "20260101_120000_unknown.jsonl"
         _write_session(f, _circle_frames())
+        storage.register_legacy(d, f)
         r1 = dash.session_track(f)
         tid = r1["track_id"]
 
@@ -139,24 +153,24 @@ class TestHalfLapSelfHeal:
         lib = dash.load_tracks(d)
         assert lib["sessions"][f.name] == before
 
-    def test_识别队列_异常场与活场不进队(self, dash, tmp_path):
-        # —— 场景 1：录制中（status.json 新鲜）——
-        # live = 录制中且文件 20s 内被写过，此时全场都是「文件还在长」的活场，
-        # 一个都不进识别队列（拿去算指纹就是半截的）。
+    def test_识别队列_异常场与活场不进队(self, dash, tmp_path, monkeypatch):
+        # 旧状态的 file 只标记一个当前场次，其他未登记条目仍受保护。
         d = tmp_path
+        monkeypatch.setattr(dash, "HUB", dash.TelemetryHub(d / "status.json"), raising=False)
         f_anom = d / "20260101_120000_unknown.jsonl"
         _write_session(f_anom,
                        [{"lap": 0, "t": float(i) / 10.0} for i in range(5)])
         f_live = d / "20260101_130000_unknown.jsonl"
         _write_session(f_live, _circle_frames(full=False))
         (d / "status.json").write_text(
-            json.dumps({"recording": True, "t": time.time()}),
+            json.dumps({"recording": True, "t": time.time(), "file": f_live.name}),
             encoding="utf-8")
 
         sess = dash.list_sessions(d)
         rows = {s["file"]: s for s in sess}
         assert rows[f_anom.name]["anomalous"] is True
-        assert rows[f_anom.name]["live"] is True, "录制中的异常场也受活场保护"
+        assert rows[f_anom.name]["live"] is False
+        assert f_anom.exists() and rows[f_anom.name]["storage_state"] == "UNKNOWN"
         assert rows[f_live.name]["live"] is True
 
         # —— 场景 2：没在录制 ——异常场不进队，正常场进队 ——
@@ -164,6 +178,7 @@ class TestHalfLapSelfHeal:
         d2.mkdir()
         f_done = d2 / "20260101_140000_unknown.jsonl"
         _write_session(f_done, _circle_frames())
+        storage.register_legacy(d2, f_done)
         dash.list_sessions(d2)
         deadline = time.time() + 15
         while time.time() < deadline:

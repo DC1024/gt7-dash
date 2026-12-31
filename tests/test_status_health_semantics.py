@@ -179,7 +179,7 @@ class TestSchema2Incremental:
         assert snap["seq"] == 3
         assert len(hub.snapshot()["history"]) == 3, "不带 since 应返回整窗"
 
-    def test_background_refresh_fills_buffer(self, dash, tmp_path):
+    def test_background_refresh_fills_buffer(self, dash, tmp_path, request):
         """后台线程按固定频率刷新：慢速 API 消费者也能拿到完整窗口。
 
         不调用 snapshot（那会顺带 refresh），直接看 _buffer：
@@ -188,6 +188,7 @@ class TestSchema2Incremental:
         sf = tmp_path / "status.json"
         hub = dash.TelemetryHub(sf)
         hub.start_background_refresh(0.02)
+        request.addfinalizer(hub.stop_background_refresh)
 
         self._write(sf, seq=3,
                     full=[self._f(1, 10), self._f(2, 20), self._f(3, 30)],

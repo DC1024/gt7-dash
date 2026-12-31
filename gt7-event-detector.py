@@ -85,8 +85,8 @@ class Sample:
     quali_pos: int = 0
     num_cars: int = 0
     # 油量：gas_level 单位随动力类型变化（燃油车=升，电车=剩余 kWh）。
-    # 进站检测只关心"短时间内明显上升"这个**相对变化**，与单位无关。
-    gas_level: float = 0.0
+    # 仅在容量已知且为正时按液体燃料检测加油。缺读数不能当作空箱。
+    gas_level: float | None = None
     gas_capacity: float = 0.0
 
     # 元信息（解码得到，可能为 None）
@@ -178,7 +178,7 @@ class Thresholds:
     pit_speed_max: float = 70.0
     pit_min_duration: float = 4.0
     # 加油判据：上升量超过 max(绝对值, 容量的这个比例)。
-    # 电车没有"加油"，但进站充电同样会让 gas_level（剩余 kWh）上升。
+    # 纯电车回充时也会增加电量，不能以此判断进站。
     pit_refuel_abs: float = 1.0
     pit_refuel_ratio: float = 0.02
     # 🔴 「整段平均速度」下限：用来把**暂停/停车**和**维修区通行**分开。
@@ -773,26 +773,21 @@ class EventDetector:
         if not samples:
             return []
 
-        # —— 1. 过滤出有效名次序列 ——
-        series: list[tuple[int, float, int]] = []
-        for i, s in enumerate(samples):
-            pos = int(s.quali_pos or 0)
-            cap = int(s.num_cars or 0)
-            if pos <= 0 or pos == 65535:
-                continue
-            if cap and pos > cap:
-                continue
-            series.append((i, s.t, pos))
-        if len(series) < 3:
-            return []
-
-        # —— 2. 按「连续同值」分组，只保留够长的组（防抖）——
+        # 逐帧过滤后直接归组，避免额外保留整场的名次数组。
         groups: list[list] = []          # [pos, t_start, t_end, first_idx]
-        for idx, t, pos in series:
-            if groups and groups[-1][0] == pos:
-                groups[-1][2] = t
+        previous = -1
+        for i, s in enumerate(samples):
+            pos = s.quali_pos or 0
+            cap = s.num_cars or 0
+            if not (0 < pos < 65000 and pos == int(pos)) or (cap and pos > cap):
+                continue
+            pos = int(pos)
+            # 无效名次不算作稳定时长。恢复后从首个连续有效样本重新确认。
+            if groups and i == previous + 1 and groups[-1][0] == pos:
+                groups[-1][2] = s.t
             else:
-                groups.append([pos, t, t, idx])
+                groups.append([pos, s.t, s.t, i])
+            previous = i
         stable = [g for g in groups if g[2] - g[1] >= th.position_hold_s]
         if len(stable) < 2:
             return []
@@ -813,8 +808,9 @@ class EventDetector:
             conf = 0.9 if mag == 1 else (0.7 if mag == 2 else 0.5)
             gained = delta > 0
             out.append(Event(
-                t_start=t_chg - th.position_hold_s / 2,
-                t_end=t_chg + th.position_hold_s / 2,
+                # 起点取新名次的第一帧。防抖确认可能跨线，不能把起点前移到上一圈。
+                t_start=t_chg,
+                t_end=t_chg + th.position_hold_s,
                 type=EventType.OVERTAKE,
                 confidence=conf,
                 lap=samples[cur[3]].lap_count,
@@ -832,20 +828,17 @@ class EventDetector:
         return out
 
     def detect_pit_like(self, samples: list[Sample]) -> list[Event]:
-        """进站（含加油 / 充电）。
+        """进站（含加油）。
 
         GT7 **不广播**"是否在维修区"，只能从行为推断。两条独立证据：
 
           ① **加油**：`gas_level` 在几秒内明显上升。
-             这是强证据 —— 比赛中只有进站才可能补充燃料/电量。
+             仅适用于液体燃料。纯电车减速回充也会增加电量。
           ② **长时间低速**：速度持续低于 `pit_speed_max`（维修区限速 60）。
              这是弱证据 —— 慢弯、事故、堵车、打滑后重新起步都会命中。
 
         所以只有 ① 给高置信度；单独 ② 必须同时满足「持续够久 + 几乎不给油」
         才以低置信度报出来，并在证据里写明"也可能是事故/堵车"。
-
-        ⚠️ 电车没有"加油"，但进站充电同样让 `gas_level`（剩余 kWh）上升，
-           判据只比较**相对变化**，与单位无关。
 
         ⚠️ 协议层限制：**油箱已满的进站无法与暂停区分**。
            真实案例——一场比赛里玩家进站但油量恒为 100.0，车在维修区静止
@@ -863,7 +856,10 @@ class EventDetector:
             dt = b.t - a.t
             if not (0.0 < dt <= 5.0):
                 continue
-            cap = max(a.gas_capacity, b.gas_capacity)
+            if (not a.gas_capacity or a.gas_capacity <= 0 or a.gas_capacity != b.gas_capacity
+                    or a.gas_level is None or b.gas_level is None or min(a.gas_level, b.gas_level) < 0):
+                continue
+            cap = a.gas_capacity
             need = max(th.pit_refuel_abs, cap * th.pit_refuel_ratio)
             if b.gas_level - a.gas_level >= need:
                 refuel_t.append(b.t)
@@ -882,7 +878,7 @@ class EventDetector:
             hit = [t for t in refuel_t if t0 - 3.0 <= t <= t1 + 3.0]
             avg_spd = sum(s.speed_kph for s in seg) / len(seg)
             if hit:
-                conf, why = 0.95, "低速段内检测到油量上升（加油/充电）"
+                conf, why = 0.95, "低速段内检测到油量上升（加油）"
             elif avg_spd < th.pit_min_avg_speed:
                 # 整段几乎静止 = 暂停 / 停车，不是维修区通行。
                 # 这一段以前会被误报成进站（实测一场比赛 2 次误报）。
@@ -902,7 +898,9 @@ class EventDetector:
                     "最低速度_kph": round(min(s.speed_kph for s in seg), 1),
                     "平均速度_kph": round(avg_spd, 1),
                     "平均油门": round(avg_thr, 3),
-                    "油量变化": round(seg[-1].gas_level - seg[0].gas_level, 2),
+                    "油量变化": (round(seg[-1].gas_level - seg[0].gas_level, 2)
+                                 if seg[-1].gas_level is not None and seg[0].gas_level is not None
+                                 else None),
                     "判据": why,
                 },
                 comment_hint="车辆进入维修区（低速通行 / 补能），这一段不是正常驾驶节奏",

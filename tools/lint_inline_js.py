@@ -52,7 +52,7 @@ def main(outdir: Path) -> int:
             for i in range(600):
                 ang = 2 * math.pi * i / 600
                 fr = {
-                    "t": t + i * 0.02, "lap": lap, "speed_kph": 120.0,
+                    "t": t + i * 0.04, "lap": lap, "speed_kph": 120.0,
                     "rpm": 6000.0, "throttle": 0.6, "brake": 0.0, "gear": 4,
                     "car_x": 100.0 * math.cos(ang),
                     "car_z": 100.0 * math.sin(ang),
@@ -65,7 +65,7 @@ def main(outdir: Path) -> int:
                 if i == 0 and lap == 2:
                     fr["last_lap_ms"] = 24000
                 f.write(json.dumps(fr, separators=(",", ":")) + "\n")
-            t += 12.0
+            t += 24.0
 
     dash.HUB = dash.TelemetryHub(hist / "status.json")
     dash.PAGE = dash.build_page()

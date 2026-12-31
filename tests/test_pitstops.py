@@ -77,7 +77,10 @@ def test_pitstop_stints_and_position_events(dash, tmp_path):
     assert (st[1]["from_lap"], st[1]["to_lap"]) == (3, 3)
     assert st[1]["after_stop"] is True and st[0]["after_stop"] is False
     # 段内均耗：第一段 ~20%/2 圈 = 10%/圈
-    assert st[0]["fuel_per_lap"] is not None and 5 < st[0]["fuel_per_lap"] < 15
+    assert st[0]["fuel_per_lap"] == st[0]["fuel_per_lap_pct"] == 10
+    assert st[0]["fuel_used"] == 20
+    assert abs(st[1]["fuel_used"] - 15) < 0.1
+    assert abs(sum(x["fuel_used_pct"] for x in st) - 35) < 0.1
 
     # —— 名次：超车（5→4，delta=-1）与被超（4→6，delta=+2）——
     evs = [e for e in out["pos_events"] if e.get("from") is not None]

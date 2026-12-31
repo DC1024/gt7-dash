@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import bisect
 import math
+from dataclasses import dataclass
 from pathlib import Path
+
+import gt7_laps
 
 # —— 车型解析 ——————————————————————————————
 
@@ -864,7 +867,7 @@ def _lap_distance_m(frames: list[dict]) -> float:
     for f in frames:
         if prev is not None:
             dt = (f.get("t") or 0.0) - (prev.get("t") or 0.0)
-            if 0.001 < dt < 1.0:
+            if 0.001 < dt < 1.0 and not _pause_state(prev):
                 dist += (prev.get("speed_kph") or 0.0) / 3.6 * dt
         prev = f
     return dist
@@ -872,6 +875,23 @@ def _lap_distance_m(frames: list[dict]) -> float:
 
 # 单帧位移超过这个数（>3600 km/h）判为坐标跳变（撞车回放/传送），不计入弧长
 _LAP_GEO_GAP_M = 100.0
+_PAUSE_DRIFT_M = 0.5
+
+
+def _geometry_samples(frames):
+    """只为弧长计算固定暂停位置。保留原帧，让驾驶时钟独立核验位移和恢复帧。"""
+    anchor = None
+    for frame in frames:
+        x, z = frame.get("car_x"), frame.get("car_z")
+        if x is None or z is None:
+            anchor = None
+        elif anchor is not None and math.hypot(x - anchor[0], z - anchor[1]) <= _PAUSE_DRIFT_M:
+            x, z = anchor
+        if _pause_state(frame) is not True:
+            anchor = None
+        elif anchor is None and x is not None and z is not None:
+            anchor = (x, z)
+        yield frame, x, z
 
 
 def _lap_geo_length(frames: list[dict]) -> float:
@@ -887,8 +907,7 @@ def _lap_geo_length(frames: list[dict]) -> float:
     total = 0.0
     prev: tuple[float, float] | None = None
     n = 0
-    for f in frames:
-        x, z = f.get("car_x"), f.get("car_z")
+    for _, x, z in _geometry_samples(frames):
         if x is None or z is None:
             prev = None
             continue
@@ -964,30 +983,15 @@ def _reference_lap_dist(dists: dict[int, float]) -> float:
 
 
 def official_lap_times(laps: dict[int, list[dict]]) -> dict[int, float]:
-    """从帧里的 `last_lap_ms` 还原每圈的**官方用时**（秒）。
+    """仅使用按原始插入顺序相邻的连续圈号，不跨缺圈或重开分配成绩。"""
+    return gt7_laps.official_times(
+        (lap, f.get("last_lap_ms")) for lap, frames in laps.items() for f in frames
+    )
 
-    🔴 语义：`lap` 变成 N 的**第一帧**，其 `last_lap_ms` 是第 N-1 圈的官方
-       用时（冲线后游戏才把圈号 +1）。所以第 N 圈的值要去第 N+1 圈的首帧找。
 
-    🔴 为什么需要它：帧跨度 = 圈首帧到圈末帧的**墙上时间**，会把暂停、进站
-       的等待算进圈速（实测第 11 圈 182s，官方 127s）。GT7 自己的计时不含
-       暂停，`last_lap_ms` 才是用户在游戏里看到的数字。
-
-    最后一圈没有「下一圈」可查（比赛结束/录制中断）→ 不返回，调用方回退
-    帧跨度。只接受 20s~1h 的值，0 / 0xFFFFFFFF / 菜单态垃圾值都跳过。
-    """
-    ordered = sorted(laps)
-    out: dict[int, float] = {}
-    for i in range(len(ordered) - 1):
-        n, nxt = ordered[i], ordered[i + 1]
-        frames = laps.get(nxt) or []
-        # 冲线后可能有一两帧还没更新 last_lap，往后看几帧
-        for f in frames[:5]:
-            ms = f.get("last_lap_ms")
-            if isinstance(ms, (int, float)) and 20_000 <= ms <= 3_600_000:
-                out[n] = round(float(ms) / 1000.0, 3)
-                break
-    return out
+def frame_lap_times(frames) -> dict[int, float]:
+    """从未分组帧提取官方值，保留圈号回退等原始顺序信息。"""
+    return gt7_laps.official_times((f.get("lap"), f.get("last_lap_ms")) for f in frames)
 
 
 def lap_distances(laps: dict[int, list[dict]]) -> tuple[dict[int, float], float]:
@@ -1024,6 +1028,53 @@ def lap_is_complete(dist: float, med: float,
     if med <= 0:
         return True
     return lo * med <= dist <= hi * med
+
+
+@dataclass(frozen=True, slots=True)
+class LapSummary:
+    lap: int
+    time: float
+    span: float
+    source: str
+    distance: float
+    reason: str | None
+
+    @property
+    def complete(self) -> bool:
+        return self.reason is None
+
+
+def lap_summaries(laps: dict[int, list[dict]], official: dict[int, float] | None = None,
+                  in_progress: int | None = None) -> dict[int, LapSummary]:
+    """保留可读的残圈和实际圈速。排名、对比与参考线共用同一套准入规则。"""
+    if official is None:
+        official = official_lap_times(laps)
+    distances, ref = lap_distances(laps)
+    spans = {n: (fs[-1].get("t") or 0.0) - (fs[0].get("t") or 0.0)
+             for n, fs in laps.items() if len(fs) >= 2 and gt7_laps.valid_lap(n)}
+    # 两圈无法估计同长簇。沿用分段的保护，优先排除时钟跳变造成的超长圈。
+    # 正在跑的末圈不能反过来决定整条赛道的基准距离。
+    available = {n: distances[n] for n in spans if n != in_progress and distances[n] > 0}
+    if in_progress is not None:
+        ref = _reference_lap_dist(available)
+    if not ref and len(available) == 2:
+        normal = [distance for n, distance in available.items()
+                  if not (official.get(n) and spans[n] > 1.5 * official[n])]
+        ref = max(normal) if normal else min(available.values())
+    results = {}
+    for n, span in sorted(spans.items()):
+        off = official.get(n)
+        duration = off if off is not None else span
+        reason = None
+        if n == in_progress:
+            reason = "lap_in_progress"
+        elif duration < 20:
+            reason = "too_short"
+        elif not lap_is_complete(distances[n], ref):
+            reason = "incomplete_distance"
+        results[n] = LapSummary(int(n), round(duration, 3), round(span, 3),
+                                "official" if off is not None else "span", distances[n], reason)
+    return results
 
 
 def clean_laps(frames: list[dict],
@@ -1100,14 +1151,13 @@ def lap_samples(frames: list[dict], geo: bool | None = None) -> list[dict]:
     geo_vals: list[float] = []
     prev = None
     prev_xyz = None
-    for f in frames:
+    for f, x, z in _geometry_samples(frames):
         t = f.get("t") or 0.0
         v = (f.get("speed_kph") or 0.0) / 3.6
         if prev is not None:
             dt = t - prev["t"]
-            if 0.001 < dt < 1.0:
+            if 0.001 < dt < 1.0 and not _pause_state(prev):
                 dist += prev["v"] * dt
-        x, z = f.get("car_x"), f.get("car_z")
         if x is not None and z is not None:
             if prev_xyz is not None:
                 d = math.hypot(x - prev_xyz[0], z - prev_xyz[1])
@@ -1120,6 +1170,7 @@ def lap_samples(frames: list[dict], geo: bool | None = None) -> list[dict]:
         g = f.get("g_force") or [0.0, 0.0, 0.0]
         pts.append({
             "dist": dist, "t": t, "t_rel": 0.0, "v": v,
+            "paused": f.get("paused"), "flags": f.get("flags"),
             "speed_kph": f.get("speed_kph", 0.0),
             "throttle": f.get("throttle", 0.0),
             "brake": f.get("brake", 0.0),
@@ -1134,7 +1185,9 @@ def lap_samples(frames: list[dict], geo: bool | None = None) -> list[dict]:
                                      g[1] if len(g) > 1 else 0.0), 3),
             "x": f.get("car_x"), "z": f.get("car_z"),
         })
-        prev = {"t": t, "v": v}
+        prev = pts[-1]
+        if f.get("t") is None:
+            prev["missing_t"] = True
 
     if geo is True:
         use_geo = geo_total > 0
@@ -1187,32 +1240,130 @@ def resample_series(pts: list[dict], key: str, step: float = 10.0,
 
 # —— 圈间时间差 ——————————————————————————————
 
+@dataclass(frozen=True, slots=True)
+class DrivingClock:
+    seconds: list[float]
+    reason: str | None = None
+    paused_s: float = 0.0
+
+    @property
+    def reliable(self) -> bool:
+        return self.reason is None
+
+
+def _pause_state(frame) -> bool | None:
+    paused = frame.get("paused")
+    flags = frame.get("flags")
+    if paused is not None and paused not in (True, False):
+        return None
+    if flags is None:
+        return bool(paused)
+    if type(flags) not in (int, float) or not (0 <= flags <= 65535 and int(flags) == flags):
+        return None
+    bit = bool(int(flags) & 0x02)
+    return bit if paused is None or bit == bool(paused) else None
+
+
+def _pause_position(frame):
+    if "dist" in frame:  # lap_samples 的点
+        return frame.get("x"), frame.get("z")
+    return frame.get("car_x"), frame.get("car_z")
+
+
+def driving_clock(frames: list[dict], official: float | None = None) -> DrivingClock:
+    """按区间左端的显式暂停状态计时，保留原始时间给录像、剖面与事件使用。"""
+    if len(frames) < 2:
+        return DrivingClock([], "insufficient_samples")
+    states = [_pause_state(f) for f in frames]
+    if None in states:
+        return DrivingClock([], "pause_conflict")
+    stamps = [f.get("t") if "t" in f else f.get("t_rel") for f in frames]
+    if (any(type(t) not in (int, float) or not math.isfinite(t) for t in stamps)
+            or any(f.get("missing_t") for f in frames if "dist" in f)):
+        return DrivingClock([], "bad_timestamp")
+    intervals = [b - a for a, b in zip(stamps, stamps[1:])]
+    if any(dt < 0 for dt in intervals):
+        return DrivingClock([], "time_reversal")
+    normal = [dt for dt, paused in zip(intervals, states) if not paused and dt > 0]
+    center = _median(normal)
+    normal = [dt for dt in normal if dt <= center * 5]
+    if len(normal) < 3:
+        return DrivingClock([], "insufficient_samples")
+    cadence = _median(normal)
+    max_gap = max(1.0, 5 * cadence)
+    elapsed = [0.0]
+    stopped = 0.0
+    anchor = None
+    for i, dt in enumerate(intervals):
+        if states[i]:
+            # 整段停顿以首次暂停位置为准，不能让不断小幅移动的车辆被误当成静止。
+            if anchor is None:
+                anchor = _pause_position(frames[i])
+            x0, z0 = anchor
+            x1, z1 = _pause_position(frames[i + 1])
+            if any(v is None or not math.isfinite(v) for v in (x0, z0, x1, z1)):
+                return DrivingClock([], "pause_position_unknown")
+            moved = math.hypot(x1 - x0, z1 - z0)
+            resume = 0.0
+            if not states[i + 1] and moved > _PAUSE_DRIFT_M:
+                # 去重可能省略了原地恢复帧。只容许恢复帧前进一个采样间隔的距离。
+                speed = max(0, frames[i + 1].get("speed_kph") or 0) / 3.6
+                resume = min(cadence, dt)
+                if moved > _PAUSE_DRIFT_M + speed * resume * 1.25:
+                    return DrivingClock([], "pause_motion")
+            elif moved > _PAUSE_DRIFT_M:
+                return DrivingClock([], "pause_motion")
+            stopped += dt - resume
+        else:
+            anchor = None
+            if dt > max_gap:
+                return DrivingClock([], "unknown_gap")
+        elapsed.append(max(elapsed[-1], stamps[i+1] - stamps[0] - stopped))
+    if official is not None:
+        if abs(elapsed[-1] - official) > max(0.1, 2 * cadence) + 1e-8:
+            return DrivingClock([], "official_mismatch", stopped)
+        # 只对齐终点附近的采样误差，不按比例重分配各段。
+        elapsed[-1] = official
+        i = len(elapsed) - 2
+        while i > 0 and elapsed[i] > official:
+            elapsed[i] = official
+            i -= 1
+    return DrivingClock(elapsed, paused_s=stopped)
+
+
+def _unavailable_diff(step: float, reason: str) -> dict:
+    return {"step": step, "grid": [], "diff_ms": [], "ref_t_rel_ms": [],
+            "reliable": False, "reason": reason}
+
+
 def time_diff(cur_pts: list[dict], ref_pts: list[dict],
-              step: float = 10.0) -> dict:
-    """本圈 vs 参考圈的逐距离时间差。
-
-    diff_ms = t_本圈(d) - t_参考圈(d)。**正值 = 本圈在该距离段丢时间**，
-    负值 = 本圈更快。公共距离取两圈较短者。
-
-    ref_t_rel_ms = 参考圈跑到该距离用的毫秒数——前端 X 轴同时标注
-    「位置(米)」和「参考圈到此处的时间」，用户才知道正负发生在哪。
-    """
+              step: float = 10.0, *, cur_official: float | None = None,
+              ref_official: float | None = None) -> dict:
+    """按相同距离比较驾驶时间。正值表示本圈到达该位置更晚。"""
     if not cur_pts or not ref_pts:
-        return {"step": step, "grid": [], "diff_ms": [], "ref_t_rel_ms": []}
+        return _unavailable_diff(step, "no_data")
+    if not math.isfinite(step) or step <= 0:
+        return _unavailable_diff(step, "invalid_step")
+    cur = driving_clock(cur_pts, cur_official)
+    ref = driving_clock(ref_pts, ref_official)
+    if cur.reason or ref.reason:
+        return _unavailable_diff(step, cur.reason or ref.reason)
     common = min(cur_pts[-1]["dist"], ref_pts[-1]["dist"])
+    if common <= 0:
+        return _unavailable_diff(step, "no_distance")
     grid: list[float] = []
     d = 0.0
     while d < common:
         grid.append(round(d, 1))
         d += step
     cur_d = [p["dist"] for p in cur_pts]
-    cur_t = [p["t_rel"] for p in cur_pts]
     ref_d = [p["dist"] for p in ref_pts]
-    ref_t = [p["t_rel"] for p in ref_pts]
-    diff = [round((_interp(cur_d, cur_t, d) - _interp(ref_d, ref_t, d)) * 1000, 1)
-            for d in grid]
-    ref_ms = [round(_interp(ref_d, ref_t, d) * 1000, 1) for d in grid]
-    return {"step": step, "grid": grid, "diff_ms": diff, "ref_t_rel_ms": ref_ms}
+    ref_s = [_interp(ref_d, ref.seconds, d) for d in grid]
+    diff = [round((_interp(cur_d, cur.seconds, d) - t) * 1000, 1)
+            for d, t in zip(grid, ref_s)]
+    return {"step": step, "grid": grid, "diff_ms": diff,
+            "ref_t_rel_ms": [round(t * 1000, 1) for t in ref_s],
+            "reliable": True, "reason": None}
 
 
 # —— 峰谷检测 ——————————————————————————————
@@ -1382,167 +1533,101 @@ def race_line_of_lap(frames: list[dict] | None = None, lap_no: int = 0,
 
 # —— 分段计时 / 理论最快圈 ——————————————————————
 
-def _lap_sector_split(fs: list[dict], n_sectors: int):
-    """一圈按**距离**等分 → (各段用时, 圈长m, 圈总用时s)；采样点不足返回 None。
-
-    用距离等分而不是时间等分：段边界固定在同一段路上，跨圈才有可比性
-    （时间等分会让每圈的"段"落在不同位置，段用时差就失去意义）。
-    """
+def _lap_sector_split(fs: list[dict], n_sectors: int, official: float | None = None):
+    """按距离等分。只有驾驶计时轴可信时才返回各段秒数。"""
     pts = lap_samples(fs)
     if len(pts) < 10:
-        return None
+        return [], "insufficient_samples"
     total = pts[-1]["dist"]
     if total <= 0:
-        return None
+        return [], "no_distance"
+    clock = driving_clock(pts, official)
+    if not clock.reliable:
+        return [], clock.reason
+    if official is None and clock.paused_s > 0:
+        # 此时成绩只能取包含暂停的原始跨度，不能把暂停时长算成可提升空间。
+        return [], "pause_without_official"
     dists = [q["dist"] for q in pts]
-    trels = [q["t_rel"] for q in pts]
-    times = []
-    for k in range(n_sectors):
-        a = _interp(dists, trels, total * k / n_sectors)
-        b = _interp(dists, trels, total * (k + 1) / n_sectors)
-        times.append(b - a)
-    return times, total, pts[-1]["t_rel"]
+    boundaries = [_interp(dists, clock.seconds, total * k / n_sectors)
+                  for k in range(n_sectors + 1)]
+    return [b - a for a, b in zip(boundaries, boundaries[1:])], None
 
 
 def sector_times(laps: dict[int, list[dict]], n_sectors: int = 4,
                  tol: float = 0.05, dist_tol: float = 0.03,
-                 official: dict[int, float] | None = None) -> dict:
-    """分段计时 + 理论最快圈。
-
-    每圈按距离等分成 n_sectors 段、插值出各段用时；每段取所有**可信圈**里
-    的最快值求和 = 理论最快圈。它与实际最快圈的差，就是「你已经有能力跑出来、
-    只是还没在同一圈里连起来」的时间 —— 这才是分段计时真正有用的产出。
-
-    🔴 必须先过滤异常圈：冲出赛道 / 进站 / 打转的圈里，某一小段可能
-       "恰好很快"，把理论值拉到不真实地低。实测 LM55 23 圈不过滤得到
-       +8.48% 的假空间，只留 ≤最快圈*(1+tol) 的 5 圈才是真实的 +0.71%。
-       所以理论值**只在可信圈 ≥2 圈时**才给出，否则宁可空着（reliable=False）
-       也不给一个会骗人的数字。
-
-    🔴 圈长不一致的圈必须单独排除（dist_tol 那一路）。段边界是按各圈**自己的**
-       圈长等分的，所以只有"跑满一整圈"的圈，段边界才落在同一段路上。实测同一场
-       里第 1 圈只有 6129.6m（最快圈 6937.8m 的 88%，录像从半圈处开始），
-       它的 S1 插出来 25.229s，比全场最快的 33.208s 还"快" 8 秒 —— 纯粹是
-       边界错位，不是真本事。
-       ⚠️ 这不只是显示难看：**圈长偏短的圈总时长也偏短，完全可能被选成
-       actual_best**，那样"实际最快圈"和"潜在空间"一起就错了。所以筛选
-       发生在选 actual_best **之前**，不只是从 counted 里剔掉。
-       判据用基准圈长 ±dist_tol（`_reference_lap_dist`，最大同长簇；圈数 <3
-       时不按距离筛）：出赛道多跑一截会让圈长变长，取最大反而会以偏为准。
-
-    🔴 `actual_best_lap` 优先用官方 `last_lap`（与圈速表/圈间对比同一口径），
-       段用时按 官方/span 等比例缩放，保证各段之和等于展示的圈速。
-
-    ⚠️ 理论最快圈 < 实际最快圈是**正常**的，不要把它"修"成相等。
-    ⚠️ 残余偏差：即使同为完整圈，圈长仍有约 ±0.3% 的差（本次 5 个可信圈
-       6936~6960m），段边界会错开十几米，理论值因此可能乐观 0.1~0.3s。
-       所以 laps[].dist_m 要展示出来，让人看得见可比性。
-    """
-    out: dict = {
+                 official: dict[int, float] | None = None,
+                 summaries: dict[int, LapSummary] | None = None) -> dict:
+    """实际成绩按完整圈排名。理论成绩另需距离可比、接近最快且有可信驾驶时间。"""
+    out = {
         "n_sectors": n_sectors, "tol": tol, "dist_tol": dist_tol,
-        "laps": [], "best_each_s": [],
-        "theoretical_best_s": None, "actual_best_s": None,
-        "actual_best_lap": None,
+        "laps": [], "best_each_s": [], "theoretical_best_s": None,
+        "actual_best_s": None, "actual_best_lap": None,
         "potential_gain_s": None, "potential_gain_pct": None,
         "counted_laps": [], "partial_laps": [], "ref_dist_m": None,
-        "reliable": False, "note": "",
+        "reliable": False, "reason": None, "note": "",
     }
-    raw: dict[int, tuple] = {}
-    for ln, fs in sorted(laps.items()):
-        r = _lap_sector_split(fs, n_sectors)
-        if r is not None:
-            raw[ln] = r
-    if not raw:
-        out["note"] = "没有可用于分段的圈（采样点不足）"
-        return out
-
-    # —— 圈长一致性：只有跑满整圈的圈，段边界才落在同一段路上 ——
-    # 🔴 基准优先用 _reference_lap_dist（最大同长簇）。1~2 圈时它不可用
-    #    （返回 0），退回「上中位数」——与旧行为一致。
-    # 🔴 先排掉「时钟跳变/多场合并」的圈：它们的 span 远大于官方用时
-    #    （>1.5x），距离被放大到 3 倍，会把基准拉歪（实测 223244：2 圈，
-    #    中位数取到 21855m 的假圈，真实圈被判 partial、最快圈报错）。
     if official is None:
         official = official_lap_times(laps)
-    normal_dists = {n: v[1] for n, v in raw.items()
-                    if not (official.get(n) and v[2] > official[n] * 1.5)}
-    d_ref = _reference_lap_dist(normal_dists) if normal_dists else 0.0
-    if d_ref <= 0:
-        if normal_dists:
-            vals = sorted(normal_dists.values())
-            d_ref = vals[len(vals) // 2]       # 上中位数（1~2 圈）
-        else:
-            d_ref = min(v[1] for v in raw.values())   # 全被跳变排除 → 取最短
-    out["ref_dist_m"] = round(d_ref, 1)
-    usable = {n: v for n, v in raw.items()
-              if abs(v[1] - d_ref) <= d_ref * dist_tol}
-    out["partial_laps"] = sorted(set(raw) - set(usable))
-    if not usable:
-        # 圈长全都对不上（数据异常），退回全量但明确标注不可信
-        usable = dict(raw)
-        out["note"] = "所有圈的圈长都偏离基准，分段不可比"
+    if summaries is None:
+        summaries = lap_summaries(laps, official)
+    if not summaries:
+        out.update(reason="insufficient_samples", note="没有可用于分段的圈（采样点不足）")
+        return out
 
-    # 圈速优先用官方 last_lap：帧跨度会把暂停/进站算进去，选出的
-    # 「实际最快圈」会与圈速表/圈间对比不一致。
-    def _lap_total(n: int) -> float:
-        off = official.get(n)
-        return off if off is not None else raw[n][2]
+    complete = [r for r in summaries.values() if r.complete]
+    best = min(complete, key=lambda r: (r.time, r.lap), default=None)
+    if best is not None:
+        out.update(actual_best_lap=best.lap, actual_best_s=best.time)
+    distances = {r.lap: r.distance for r in complete if r.distance > 0}
+    ref = _reference_lap_dist(distances)
+    if ref <= 0 and distances:
+        lengths = sorted(distances.values())
+        ref = lengths[len(lengths) // 2]
+    if ref > 0:
+        out["ref_dist_m"] = round(ref, 1)
 
-    actual_best_lap = min(usable, key=_lap_total)
-    actual_best = _lap_total(actual_best_lap)
-    counted = {n: v for n, v in usable.items()
-               if _lap_total(n) <= actual_best * (1 + tol)}
-    out["actual_best_lap"] = actual_best_lap
-    out["actual_best_s"] = round(actual_best, 3)
+    eligible = {}
+    for n, result in sorted(summaries.items()):
+        partial = (result.reason == "incomplete_distance"
+                   or (ref > 0 and abs(result.distance - ref) > ref * dist_tol))
+        if partial:
+            out["partial_laps"].append(n)
+        reason = result.reason or ("distance_mismatch" if partial else None)
+        times = []
+        if not reason:
+            times, reason = _lap_sector_split(laps[n], n_sectors, official.get(n))
+        if not reason and best and result.time <= best.time * (1 + tol):
+            eligible[n] = times
+        out["laps"].append({
+            "lap": n, "total_s": result.time, "span_s": result.span,
+            "time_source": result.source, "dist_m": round(result.distance, 1),
+            "sectors": [round(x, 3) for x in times] if times else [None] * n_sectors,
+            "reliable": reason is None, "reason": reason,
+            "counted": False, "is_best": result == best, "partial": partial,
+        })
 
-    # 段用时按官方圈速等比例缩放：暂停/进站让 span 大于官方值，
-    # 不缩放的话「各段之和」与 total_s 对不上，理论最快圈会算出负数空间。
-    scaled: dict[int, list[float]] = {}
-    for ln, (times, _dist, span_s) in raw.items():
-        off = official.get(ln)
-        if off is not None and span_s > 0 and abs(off - span_s) > 1e-6:
-            k = off / span_s
-            scaled[ln] = [x * k for x in times]
-        else:
-            scaled[ln] = times
-
-    if len(counted) >= 2:
-        best_each = [min(scaled[n][k] for n in counted)
-                     for k in range(n_sectors)]
-        theo = sum(best_each)
-        out["reliable"] = True
-        out["counted_laps"] = sorted(counted)
-        out["best_each_s"] = [round(x, 3) for x in best_each]
-        out["theoretical_best_s"] = round(theo, 3)
-        out["potential_gain_s"] = round(actual_best - theo, 3)
-        out["potential_gain_pct"] = round((actual_best - theo) / actual_best * 100, 2)
+    if best is None:
+        out.update(reason="no_complete_lap", note="没有已完成且距离合格的圈")
+    elif best.lap not in eligible:
+        reason = next(r["reason"] for r in out["laps"] if r["is_best"])
+        out.update(reason=reason, note="实际最快圈的计时或距离无法比较，保留实际成绩")
+    elif len(eligible) < 2:
+        out.update(reason="insufficient_laps",
+                   note=f"计时可靠且接近最快圈的圈只有 {len(eligible)} 个，不足 2 个")
     else:
-        # 只统计了信息性的段最快（不作为结论呈现）
-        out["best_each_s"] = [
-            round(min(scaled[n][k] for n in usable), 3) for k in range(n_sectors)]
-        out["note"] = (f"接近最快圈（≤{actual_best * (1 + tol):.3f}s）的圈只有 "
-                       f"{len(counted)} 个，不足 2 个，理论最快圈不可信")
-
-    for ln in sorted(raw):
-        _times, dist, span_s = raw[ln]
-        off = official.get(ln)
-        total_s = off if off is not None else span_s
-        times = scaled[ln]
-        partial = ln not in usable
-        row = {
-            "lap": ln, "total_s": round(total_s, 3),
-            "span_s": round(span_s, 3),
-            "time_source": "official" if off is not None else "span",
-            "dist_m": round(dist, 1),
-            "sectors": [round(x, 3) for x in times],
-            "counted": ln in counted, "is_best": ln == actual_best_lap,
-            "partial": partial,
-        }
-        # 残缺圈的段边界不在同一段路上，给差值只会误导，干脆不给
-        if out["reliable"] and not partial:
-            be = out["best_each_s"]
-            row["deltas"] = [round(times[k] - be[k], 3) for k in range(n_sectors)]
-        out["laps"].append(row)
+        fastest = [min(times) for times in zip(*eligible.values())]
+        theoretical = sum(fastest)
+        gain = best.time - theoretical
+        out.update(reliable=True, counted_laps=sorted(eligible),
+                   best_each_s=[round(t, 3) for t in fastest],
+                   theoretical_best_s=round(theoretical, 3),
+                   potential_gain_s=round(gain, 3),
+                   potential_gain_pct=round(gain / best.time * 100, 2))
+        for row in out["laps"]:
+            row["counted"] = row["lap"] in eligible
+            if row["reliable"]:
+                row["deltas"] = [round(t - b, 3)
+                                 for t, b in zip(row["sectors"], out["best_each_s"])]
     return out
 
 
@@ -2388,8 +2473,7 @@ def lap_line(frames: list[dict], n_points: int = _REF_LINE_POINTS,
 
     pts: list[tuple[float, float]] = []
     n_gap = 0
-    for f in frames or []:
-        x, z = f.get("car_x"), f.get("car_z")
+    for _, x, z in _geometry_samples(frames or []):
         if x is None or z is None:
             continue
         p = (float(x), float(z))
@@ -2547,7 +2631,8 @@ def match_pv_pairs(peaks_ref: list[dict], peaks_cur: list[dict],
 def analyze_compare(frames: list[dict] | None = None, ref_lap_no: int | None = None,
                     cur_lap_no: int | None = None, step: float = 10.0,
                     grouped: dict[int, list[dict]] | None = None,
-                    official: dict[int, float] | None = None) -> dict:
+                    official: dict[int, float] | None = None,
+                    summaries: dict[int, LapSummary] | None = None) -> dict:
     """门面：分组 → 每圈采样 → 选参考圈/对比圈 → 时间差 + 峰谷 + 赛车线。
 
     `ref_lap_no` 缺省 = 最快圈；`cur_lap_no` 缺省 = 最后一圈（圈号最大的有效圈）。
@@ -2560,8 +2645,8 @@ def analyze_compare(frames: list[dict] | None = None, ref_lap_no: int | None = N
     21 万帧两遍。
 
     `official` 可选：官方圈速映射（lap → 秒）。调用方若有**原始分组**算出的
-    版本（含 clean_laps 丢弃的末圈）就传进来，否则本函数按清洗后的分组算，
-    最后一圈会退回帧跨度。
+    版本（含 clean_laps 丢弃的末圈）就传进来。给出 frames 时先取官方值，
+    只有预分组数据时按分组的插入顺序提取。
 
     clean_laps 会剔除首/末假圈（前圈、完赛离场圈）与菜单态，
     否则 25s 的完赛余圈会被当成「最快圈」画出离场的小段赛车线。
@@ -2569,50 +2654,33 @@ def analyze_compare(frames: list[dict] | None = None, ref_lap_no: int | None = N
     clean_laps 不删（那可能是一次真实的事故圈），只能在这里挡——
     否则一段跑了 55% 的圈会以「更短的时长」被选成参考圈。
     """
+    if official is None and frames is not None:
+        official = frame_lap_times(frames)
     laps = clean_laps(frames) if grouped is None else grouped
-    # 圈完整性：距离口径（与 clean_laps / analyze_session 同一判据）。
-    # 只过滤「帧数 ≥30」不够：一次中途退出可能跑了 55% 圈长、60 多秒，
-    # 帧数完全够，时长也够，于是被当成最快圈。med==0（圈数 <3）时
-    # lap_is_complete 返回 True，保持旧行为。
-    dists, med_d = lap_distances(laps)
-    # 🔴 只保留「有效圈」的帧，而且**只为最终选中的两圈**建采样点。
-    #    旧实现给每一圈都调 lap_samples（每帧一个 10 键 dict），
-    #    20 圈 10 万帧实测 1.75s / 73MB，而结果里只用到 ref/cur 两圈。
-    valid = {n: fs for n, fs in laps.items()
-             if len(fs) >= 30
-             and lap_is_complete(dists.get(n, 0.0), med_d)}
+    if official is None:
+        official = official_lap_times(laps)
+    if summaries is None:
+        summaries = lap_summaries(laps, official)
+    valid = {n: laps[n] for n, row in summaries.items() if row.complete}
     if not valid:
         return {"laps_analyzed": 0, "lap_summary": [], "ref_lap": None,
-                "cur_lap": None, "time_diff": {"step": step, "grid": [],
-                                               "diff_ms": []},
+                "cur_lap": None, "time_diff": _unavailable_diff(step, "no_complete_lap"),
                 "peaks_ref": [], "peaks_cur": [], "pv_pairs": [],
                 "race_line": {"segments": []}}
 
-    # 摘要只需要 4 个标量，逐帧流式算即可，不必先建 10 键的采样点。
-    # 圈速优先用官方 last_lap（帧跨度会把暂停/进站算进去）。
-    # `official` 可由调用方传入（含 clean_laps 丢弃的末圈），否则就地算。
-    if official is None:
-        official = official_lap_times(laps)
+    # 只给最终选中的两圈创建逐帧采样点。
     summary = []
     for n, fs in valid.items():
-        # 🔴 duration 必须用原始帧跨度（和 analyze_session 的圈速表同一口径）。
-        #    之前用重采样最后一点的 t_rel，终点被采样网格截断，
-        #    会出现「表格标第 6 圈最快、选择器默认第 8 圈」的对不上。
-        span = (fs[-1].get("t") or 0.0) - (fs[0].get("t") or 0.0)
-        off = official.get(n)
-        dur = off if off is not None else span
+        row = summaries[n]
         speeds = [(f.get("speed_kph") or 0.0) for f in fs]
         summary.append({
-            "lap": n, "duration_s": round(dur, 3),
-            "span_s": round(span, 3),
-            "time_source": "official" if off is not None else "span",
-            # 与 lap_samples 末尾的 dist 同源（都是速度积分），round 后一致
-            "distance_m": round(dists.get(n, 0.0), 1),
+            "lap": row.lap, "duration_s": row.time,
+            "span_s": row.span, "time_source": row.source,
+            "distance_m": round(row.distance, 1),
             "max_speed_kph": max(speeds),
             "avg_speed_kph": round(sum(speeds) / len(speeds), 1),
         })
-    summary.sort(key=lambda s: s["lap"])
-    fastest = min(summary, key=lambda s: s["duration_s"])["lap"]
+    fastest = min(valid, key=lambda n: (summaries[n].time, n))
     # 指定的圈号必须真实有效（URL 可能被手改成任意值），
     # 否则回退到默认值，避免 KeyError 把整个详情页打挂。
     if ref_lap_no is None or ref_lap_no not in valid:
@@ -2628,7 +2696,8 @@ def analyze_compare(frames: list[dict] | None = None, ref_lap_no: int | None = N
     ref_pts = lap_samples(valid[ref_lap_no])
     cur_pts = (ref_pts if cur_lap_no == ref_lap_no
                else lap_samples(valid[cur_lap_no]))
-    r = time_diff(cur_pts, ref_pts, step)
+    r = time_diff(cur_pts, ref_pts, step, cur_official=official.get(cur_lap_no),
+                  ref_official=official.get(ref_lap_no))
     peaks_ref = find_peaks_valleys(ref_pts)
     peaks_cur = find_peaks_valleys(cur_pts)
     # 圈长：采样点最后一帧的累计距离（m）
