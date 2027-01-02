@@ -50,7 +50,7 @@ ARG VERSION=dev
 #    用低了会在 `go mod download` 阶段直接失败：
 #    "go.mod requires go >= 1.26.0 (running go 1.22.12)"。
 #    这条约束由 tests/test_deploy_contract.py 守着，改 go.mod 时不会忘。
-FROM golang:1.26-alpine AS gobuild
+FROM golang:1.27-alpine AS gobuild
 WORKDIR /src
 # 先只拷 go.mod/go.sum 再 download：改 main.go 时这一层能命中缓存
 COPY gt7-decrypt/go.mod gt7-decrypt/go.sum ./
