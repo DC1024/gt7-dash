@@ -43,7 +43,14 @@ jobs:
           cache-dependency-path: gt7-decrypt/go.sum
 
       - name: 安装 PyInstaller
-        run: pip install --upgrade pyinstaller
+        run: pip install --upgrade pyinstaller pytest
+
+      - name: 验证 Windows 文件锁、场次恢复与回收站
+        env:
+          PYTHONUTF8: '1'
+        run: >
+          python -m pytest -q tests/test_storage_api.py tests/test_storage_index.py
+          tests/test_storage_maintenance.py tests/test_storage_recovery.py tests/test_trash.py
 
       # 版本号从 gt7_version.py 读一次，后面 Go / PyInstaller / 校验全用它。
       # 🔴 不要在 YAML 里写死版本：真源只有一个，写第二处就是又开了一个漂移点。
@@ -76,6 +83,8 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --onefile --name gt7-dashboard
           --hidden-import gt7analysis
+          --hidden-import gt7_storage
+          --hidden-import gt7_laps
           --hidden-import gt7_version
           --add-data "gt7-event-detector.py;."
           gt7-dashboard.py
@@ -84,6 +93,9 @@ jobs:
         run: >
           pyinstaller --noconfirm --clean --onefile --name gt7-recorder
           --hidden-import gt7_version
+          --hidden-import gt7_storage
+          --hidden-import gt7_laps
+          --hidden-import gt7_maintenance
           gt7-recorder.py
 
       - name: 交叉编译解密器（windows/amd64）
@@ -127,6 +139,18 @@ jobs:
             exit 1
           }
           Write-Host "OK: exe 内已包含 gt7-event-detector.py"
+          if ($out -notmatch "gt7_storage") {
+            throw "仪表盘缺少 gt7_storage"
+          }
+          $rec = pyi-archive_viewer -l -r -b dist/gt7-recorder.exe 2>&1 | Out-String
+          if ($out -notmatch "gt7_laps" -or $rec -notmatch "gt7_laps") {
+            throw "缺少共享冲线与能耗计算模块"
+          }
+          if ($rec -notmatch "gt7_storage" -or $rec -notmatch "gt7_maintenance") {
+            throw "录制器缺少场次存储或维护模块"
+          }
+          & ./dist/gt7-recorder.exe storage --help
+          if ($LASTEXITCODE -ne 0) { throw "录制器无法加载维护命令" }
 
       - name: 校验解密器把版本烧进去了
         # ldflags 写错（变量名改了、-X 路径不对）时 go build **不会报错**，

@@ -49,7 +49,6 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -62,8 +61,11 @@ from collections.abc import Sequence
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse, parse_qs, quote
+from typing import Any, NamedTuple
+from urllib.parse import urlparse, urlsplit, parse_qs, quote, unquote
+
+import gt7_laps
+import gt7_storage as storage
 
 
 # ---------------------------------------------------------------------------
@@ -72,6 +74,12 @@ from urllib.parse import urlparse, parse_qs, quote
 
 def _expand_status_frame(h: dict) -> dict[str, Any]:
     """状态文件里的紧凑帧（字段缩写）→ 前端/API 用的完整字段名。"""
+    if (not isinstance(h, dict) or type(h.get("q", 0)) is not int
+            or type(h.get("lap")) is not int
+            or any(not storage._number(h.get(k)) for k in ("t", "s", "r", "g", "th", "bk"))
+            or any(not isinstance(h.get(k), list) or not all(map(storage._number, h[k]))
+                   for k in ("wt", "wf", "gf"))):
+        raise ValueError("实时历史帧格式无效")
     return {
         # 单调序号：schema 2 的增量续接用；schema 1 没有 → 0（前端回退全量）
         "q": h.get("q", 0),
@@ -86,6 +94,48 @@ def _expand_status_frame(h: dict) -> dict[str, Any]:
         "wheel_rads": h["wf"],
         "g_force": h["gf"],
     }
+
+
+def _status_history(rows: list, seq: int | None) -> list[dict]:
+    """全量与增量可以重叠，各自内部的序号必须递增且不超过当前帧。"""
+    if not isinstance(rows, list):
+        raise ValueError("实时历史必须为数组")
+    history = []
+    previous = 0
+    for row in rows:
+        item = _expand_status_frame(row)
+        if seq is not None and not previous < item["q"] <= seq:
+            raise ValueError("实时历史序号不匹配")
+        previous = item["q"]
+        history.append(item)
+    return history
+
+
+def _validate_status(payload: dict, frame: dict) -> None:
+    """验证完成再发布，不能把半份坏数据混入上一份快照。旧状态允许缺省字段。"""
+    if "last_rx_t" in payload and _received_at(payload) <= 0:
+        raise ValueError("收包时间无效")
+    for field in ("t", "session_start", "lap_started_at", "session_max_speed", "grid_start",
+                  "frames_total", "max_energy_recovery"):
+        if field in payload and not storage._number(payload[field]):
+            raise ValueError(f"实时字段 {field} 无效")
+    if not isinstance(payload.get("layouts", {}), dict):
+        raise ValueError("实时布局统计无效")
+    if (not storage._valid_frame({"t": payload.get("t", 0.0), "lap": 0, **frame})
+            or any(not storage._number(v) for v in (frame.get("g_force") or []))
+            or not storage._number(frame.get("min_alert_rpm", 0))
+            or not storage._number(frame.get("rpm", 0))):
+        raise ValueError("实时帧无效")
+    for field in ("lap_times", "lap_numbers", "lap_fuel"):
+        rows = payload.get(field)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            raise ValueError(f"实时字段 {field} 不是数组")
+        for row in rows:
+            if (not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int
+                    or not (storage._number(row[1]) or (field == "lap_fuel" and row[1] is None))):
+                raise ValueError(f"实时字段 {field} 明细无效")
 
 
 class TelemetryHub:
@@ -114,6 +164,9 @@ class TelemetryHub:
 
     def __init__(self, status_path: Path, buffer_size: int = 600):
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
+        self._refresh_stop = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
         self._buffer: deque[dict[str, Any]] = deque(maxlen=buffer_size)
         self._latest: dict[str, Any] | None = None
         self._session_start: float = 0.0
@@ -131,6 +184,7 @@ class TelemetryHub:
         self._last_rx_t = 0.0
         # schema 2 增量协议：本地已收到的最大帧序号
         self._last_q = 0
+        self._history_session_id: str | None = None
         # 本场发车位（接收器在开跑瞬间快照，见 gt7-recorder）
         self._grid_start = 0
         self._has_coords = False
@@ -139,7 +193,14 @@ class TelemetryHub:
         self._path: list = []
         self._gg: list = []
         self._lap_times: list = []
+        self._completed_laps = 0
+        self._lap_time_updates = None
+        self._lap_time_missing = None
+        self._lap_numbers: list = []
+        self._best_lap_ms = None
         self._lap_fuel: list = []
+        self._fuel_unit = None
+        self._fuel_level = None
         # 本场动力类型（fuel/electric/kart）与能量回收峰值（kW 量级）
         self._powertrain: str = "fuel"
         self._max_energy_recovery: float = 0.0
@@ -150,16 +211,11 @@ class TelemetryHub:
         self._lap_started_at: float = 0.0
 
     def refresh(self) -> None:
-        """
-        读状态文件，把新帧并入缓冲。
+        """后台与轮询请求串行读状态，防止较早读到的文件在较晚时覆盖新状态。"""
+        with self._refresh_lock:
+            self._refresh_status()
 
-        由 HTTP handler 每次请求时调用——没有后台线程，
-        因为没人访问时没必要读文件。
-
-        ⚠️ 历史数据从状态文件里的紧凑数组整批拿，而不是自己累加。
-            遥测 60Hz、轮询 10Hz，只靠轮询累积会丢掉 5/6 的点
-            （早期版本就是这样，曲线只有 1 帧）。
-        """
+    def _refresh_status(self) -> None:
         try:
             if not self._status_path.exists():
                 with self._lock:
@@ -167,43 +223,51 @@ class TelemetryHub:
                 return
 
             payload = json.loads(self._status_path.read_text(encoding="utf-8"))
-            frame = payload.get("frame")
-            if not frame:
+            frame = payload.get("frame") if isinstance(payload, dict) else None
+            if not isinstance(frame, dict) or not frame:
+                with self._lock:
+                    self._connected = False
                 return
 
+            _validate_status(payload, frame)
+            energy = _live_energy(frame, payload)
             # 接收器给的紧凑历史（字段缩写）→ 展开成前端要的格式
             try:
                 schema = int(payload.get("schema") or 1)
             except (TypeError, ValueError):
                 schema = 1
-            raw_hist = payload.get("history") or []
-            history = [_expand_status_frame(h) for h in raw_hist]
-            raw_full = payload.get("full")
-            full_hist = ([_expand_status_frame(h) for h in raw_full]
-                         if raw_full else None)
+            seq = payload.get("seq", 0) if schema >= 2 else None
+            sid = (payload.get("history_session_id") or payload.get("session_id")
+                   if schema >= 2 else None)
+            if schema >= 2 and (type(seq) is not int or seq < 0
+                                or (sid is not None and not isinstance(sid, str))):
+                raise ValueError("实时历史场次或序号无效")
+            history = _status_history(payload.get("history", []), seq)
+            full_hist = _status_history(payload.get("full", []), seq)
 
             with self._lock:
-                if schema >= 2:
-                    # —— schema 2：增量续接 ——
-                    # full 每约 1 秒来一次：冷启动/断档时整批重建；
-                    # 其余时候只追加 q 比本地大的帧（幂等，重复读不重复加）。
-                    seq = int(payload.get("seq") or 0)
-                    if seq < self._last_q:
-                        # 接收器重启（序号归零）→ 本地序号作废，等 full 重建
-                        self._last_q = 0
+                if (seq or 0) < self._last_q or sid != self._history_session_id:
+                    # 录制器重启或换场。新场首帧的 q 并不一定从 1 开始。
+                    self._buffer.clear()
+                    self._last_q = 0
+                    self._path = []
+                    self._gg = []
+                    self._max_energy_recovery = 0.0
+                self._history_session_id = sid
+                if seq is None:
+                    # schema 1 的每个窗口都完整替换前一个，包括空窗口。
+                    self._buffer.clear()
+                    self._buffer.extend(history)
+                else:
+                    # schema 2 定期发全量窗口，增量部分只续接本地未收过的帧。
                     if full_hist:
                         self._buffer.clear()
                         self._buffer.extend(full_hist)
-                        self._last_q = int(raw_full[-1].get("q") or 0)
-                    for h, item in zip(raw_hist, history):
-                        q = int(h.get("q") or 0)
-                        if q > self._last_q:
+                        self._last_q = full_hist[-1]["q"]
+                    for item in history:
+                        if item["q"] > self._last_q:
                             self._buffer.append(item)
-                            self._last_q = q
-                elif history:
-                    # —— schema 1（老接收器）：整批覆盖 ——
-                    self._buffer.clear()
-                    self._buffer.extend(history)
+                            self._last_q = item["q"]
                 self._latest = frame
                 self._session_start = payload.get("session_start", 0.0)
                 # 缺失时置 0（不是沿用上一场！换场后沿用会算出上一圈的角度）
@@ -220,12 +284,16 @@ class TelemetryHub:
                     self._path = payload["path"]
                 if "gg" in payload:
                     self._gg = payload["gg"]
-                if "lap_times" in payload:
-                    self._lap_times = payload["lap_times"]
-                if "lap_fuel" in payload:
-                    self._lap_fuel = payload["lap_fuel"]
-                if "powertrain" in payload:
-                    self._powertrain = payload["powertrain"]
+                self._lap_times = payload.get("lap_times") or []
+                self._lap_numbers = payload.get("lap_numbers") or []
+                self._completed_laps = _completed_laps(payload)
+                self._lap_time_updates = payload.get("lap_time_updates")
+                self._lap_time_missing = payload.get("lap_time_missing")
+                self._best_lap_ms = payload.get("session_best_lap_ms")
+                self._lap_fuel = energy["lap_fuel"]
+                self._fuel_unit = energy["fuel_unit"]
+                self._fuel_level = energy["fuel_pct"]
+                self._powertrain = energy["powertrain"]
                 if "max_energy_recovery" in payload:
                     self._max_energy_recovery = payload["max_energy_recovery"]
                 self._recording = bool(payload.get("recording"))
@@ -233,30 +301,13 @@ class TelemetryHub:
                 self._ps5_filter = payload.get("ps5_filter", "auto")
                 self._grid_start = int(payload.get("grid_start") or 0)
                 self._last_frame_t = time.time()
-                # 🔴 connected 不能只看「状态文件存在且能解析」：
-                #    PS5 关机后接收器不再更新文件，但旧文件还在，
-                #    仪表盘会永远显示「采集中」。用**数据时刻**判新鲜度：
-                #    超过 5 秒没更新（接收器 20Hz 写）= 数据流已断。
-                #
-                # 🔴 这里用的是 payload["t"]（**数据时刻**），不是文件 mtime：
-                #    recorder 会每 20 秒 touch 一次 mtime 来向 Docker
-                #    HEALTHCHECK 证明"进程还活着"（_touch_status_alive），
-                #    mtime 因此**在 PS5 关机时也是新鲜的**。
-                #    拿 mtime 判 connected 会让仪表盘永远显示"采集中"——
-                #    这两件事必须分开：mtime=进程活，t=在收包。
+                # 数据时刻在暂停去重时不变，判活用实际收包时刻。
+                # mtime 由录制器保活任务刷新，不能证明 PS5 正在发送。
                 self._last_packet_t = float(payload.get("t") or 0.0)
-                # 🔴 connected 用**收包时刻**而不是数据时刻：
-                #    游戏暂停时 PS5 仍以 60Hz 发同一帧，接收器把它们去重了，
-                #    数据时刻 t 不再前进 —— 用 t 判会误报「断线」。
-                #    老接收器没有 last_rx_t 字段 → 回退到 t（保持旧语义）。
-                rx = payload.get("last_rx_t")
-                if not isinstance(rx, (int, float)) or rx <= 0:
-                    rx = self._last_packet_t
-                self._last_rx_t = float(rx)
-                stale = time.time() - self._last_rx_t > 5.0
-                self._connected = not stale
+                self._last_rx_t = _received_at(payload)
+                self._connected = _recent_packet(self._last_rx_t)
 
-        except (OSError, json.JSONDecodeError, ValueError, KeyError):
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError):
             with self._lock:
                 self._connected = False
 
@@ -287,22 +338,28 @@ class TelemetryHub:
            拿到带空洞的 600 帧窗口（实测 2s 轮询时 163 次采样有 8 次带跳号）。
            后台线程按 10Hz 刷新后，任何消费者拿到的都是完整窗口。
         """
-        if getattr(self, "_bg_started", False):
+        if self._refresh_thread is not None and self._refresh_thread.is_alive():
             return
-        self._bg_started = True
+        self._refresh_stop.clear()
 
         def _run() -> None:
-            while True:
+            while not self._refresh_stop.is_set():
                 try:
                     self.refresh()
                 except Exception:
                     pass
-                time.sleep(interval)
+                self._refresh_stop.wait(interval)
 
-        threading.Thread(target=_run, daemon=True, name="hub-refresh").start()
+        self._refresh_thread = threading.Thread(target=_run, daemon=True, name="hub-refresh")
+        self._refresh_thread.start()
 
-    def snapshot(self, max_frames: int = 300,
-                 since: int | None = None) -> dict[str, Any]:
+    def stop_background_refresh(self) -> None:
+        self._refresh_stop.set()
+        if self._refresh_thread is not None and self._refresh_thread.is_alive():
+            self._refresh_thread.join(timeout=0.5)
+
+    def snapshot(self, max_frames: int = 300, since: int | None = None,
+                 since_session: str | None = None) -> dict[str, Any]:
         """仪表盘页面拉取。
 
         `since` 可选：只返回序号大于它的帧（增量）。前端据此只取新增部分，
@@ -312,7 +369,10 @@ class TelemetryHub:
         self.refresh()
         with self._lock:
             frames = list(self._buffer)[-max_frames:]
-            if since is not None:
+            # 新客户端同时提交场次标识。换场或序号回退时直接返回当前窗口，
+            # 防止用旧序号过滤掉重启后的首帧。只带 since 的旧客户端保留原语义。
+            if (since is not None and (since_session is None
+                    or (since_session == self._history_session_id and since <= self._last_q))):
                 frames = [f for f in frames if int(f.get("q") or 0) > since]
             latest = dict(self._latest) if self._latest else None
             # 🔴 latest 是**原始帧**，菜单态的 0xFFFF 会原样发给 /api/state 的
@@ -326,11 +386,11 @@ class TelemetryHub:
                 #    显示的其实是「场次已用时」：跑第 3 圈时它显示的是三圈的
                 #    累计时间，冲线也不归零。v1 的 current_lap_time_s 文档写的是
                 #    「本圈已用时」，也对不上。
-                lap_time = max(0.0, latest["t"] - self._lap_started_at)
+                lap_time = max(0.0, latest.get("t", self._last_packet_t) - self._lap_started_at)
             elif latest and self._session_start:
                 # 兜底：老记录器不写 lap_started_at。绝不静默给错数——
                 # 用 lap_time_source 标出来，消费方自己决定信不信。
-                lap_time = max(0.0, latest["t"] - self._session_start)
+                lap_time = max(0.0, latest.get("t", self._last_packet_t) - self._session_start)
 
             # 车型名片（车名 + 品牌 + 组别）只查一次，别在字典里调三遍。
             car = self._car_info_of(latest)
@@ -346,10 +406,17 @@ class TelemetryHub:
                 "path": self._path,
                 "gg": self._gg,
                 "lap_times": self._lap_times,
+                "lap_numbers": self._lap_numbers,
+                "completed_laps": self._completed_laps,
+                "lap_time_updates": self._lap_time_updates,
+                "lap_time_missing": self._lap_time_missing,
+                "session_best_lap_ms": self._best_lap_ms,
                 # 🔴 当前圈起点的墙上时刻：接收器每次冲线更新。
-                #    仪表盘用它反推上一圈用时，作为 GT7 不报 last_lap 时的兜底圈速来源。
+                #    仅用于显示本圈计时。未收到官方成绩时仍保留冲线序号。
                 "lap_started_at": self._lap_started_at,
                 "lap_fuel": self._lap_fuel,
+                "fuel_unit": self._fuel_unit,
+                "fuel_pct": self._fuel_level,
                 "powertrain": self._powertrain,
                 "max_energy_recovery": self._max_energy_recovery,
                 "car_name": car["name"],
@@ -366,6 +433,7 @@ class TelemetryHub:
                 "history": frames,
                 # 缓冲区里最后一帧的序号（前端下次带 ?since= 用）
                 "seq": self._last_q,
+                "history_session_id": self._history_session_id,
                 "server_time": time.time(),
             }
 
@@ -411,6 +479,47 @@ class TelemetryHub:
 HUB: TelemetryHub
 
 
+class _BackgroundJobs:
+    """同类后台任务只运行一个。退出时不再派发，当前文件的提交仍可完成。"""
+
+    def __init__(self):
+        self.stopping = threading.Event()
+        self._lock = threading.Lock()
+        self._threads: dict[str, threading.Thread] = {}
+
+    def start(self, name: str, task, *args) -> bool:
+        def run():
+            try:
+                if not self.stopping.is_set():
+                    task(*args)
+            finally:
+                with self._lock:
+                    self._threads.pop(name, None)
+
+        with self._lock:
+            if self.stopping.is_set() or name in self._threads:
+                return False
+            thread = threading.Thread(target=run, daemon=True, name=name)
+            self._threads[name] = thread
+            try:
+                thread.start()
+            except RuntimeError:
+                self._threads.pop(name, None)
+                raise
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            self.stopping.set()
+            threads = list(self._threads.values())
+        deadline = time.monotonic() + 0.5
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+
+_JOBS = _BackgroundJobs()
+
+
 # ---------------------------------------------------------------------------
 # 历史场次
 # ---------------------------------------------------------------------------
@@ -420,7 +529,7 @@ HUB: TelemetryHub
 #    各自把 250MB jsonl 读一遍纯属浪费；切换参考圈(?ref_lap=N)更是
 #    反复重读同一文件。缓存解析结果后，二次请求只算不读，
 #    页面响应从秒级降到亚秒级。jsonl 落盘后不可变，mtime+size 失效足够。
-_FRAMES_CACHE: dict[str, tuple[float, int, dict, "FrameStore"]] = {}
+_FRAMES_CACHE: dict[str, tuple[tuple, int, dict, "FrameStore"]] = {}
 # ThreadingHTTPServer 是多线程的：缓存的读-改-写必须加锁，否则并发请求下
 # dict 可能在迭代中被另一个线程修改（RuntimeError / 读到半成品条目）。
 _CACHE_LOCK = threading.RLock()
@@ -474,63 +583,10 @@ def _frames_cache_touch(key: str, ent) -> None:
 # 剩下 36 个（tyre_press / seq / position / hand_brake / susp_height …）
 # 全库没有一处读，存进内存纯属白占 —— 而内存正是原来的瓶颈。
 #
-# 🔴 以后要读新字段，必须加进 _FRAME_COL_KIND，否则读到的是 None。
+# 🔴 以后要读新字段，必须加进 gt7_storage.FRAME_COL_KIND，否则读到的是 None。
 #    忘了加也不会静默出错：FrameStore 会把「读了但没存的字段」记进 MISSED_FIELDS，
 #    tests/test_frame_store.py 会因此失败。
-# 每个存储字段的落地方式：'n'=float64 标量列 / 'a'=float64 数组列（如 g_force）
-# / 'b'=布尔 / 's'=字符串（内部表 + 索引）
-_FRAME_COL_KIND: dict[str, str] = {
-    "t": "n", "lap": "n", "speed_kph": "n", "rpm": "n",
-    "throttle": "n", "brake": "n", "gear": "n",
-    "car_x": "n", "car_z": "n",
-    "gas_level": "n", "gas_capacity": "n", "car_code": "n",
-    # 🔴 比赛进行中 quali_pos(0x84) = **当前名次**（逐帧实时变）——进站与名次
-    #    时间线卡（/pitstops）的唯一名次来源。此前全库无人读所以没存；
-    #    加入后老场次照样能读出（recorder 落盘就有该字段）。
-    "quali_pos": "n",
-    # 参赛车数：超车事件用它校验名次是否合法（名次 > 车数 = 脏数据）。
-    # 与 quali_pos 同源（0x86），都是 u16。
-    "num_cars": "n",
-    # GT7 官方的「上一圈用时」（毫秒）。圈速表优先用它：帧跨度会把暂停/进站
-    # 的墙上时间算进去（实测第 11 圈 182s vs 官方 127s）。
-    # 🔴 值出现在**下一圈的首帧**（冲线后 lap 才 +1），见
-    #    gt7analysis.official_lap_times。
-    "last_lap_ms": "n",
-    "g_force": "a",
-    # 四轮角速度（rad/s，顺序 前左/前右/后左/后右）。
-    # 只有它是「车轮实际转多快」的唯一来源 —— 车身速度传感器测不出空转和抱死，
-    # 轮胎滑移检测（gt7analysis.wheel_slip）全靠它。一场 217k 帧多占约 7 MB。
-    "wheel_rads": "a",
-    # 四轮胎温（℃）与悬挂行程（m）：事件卡的「轮胎滥用」证据要读。
-    # 🔴 实测（两场真实 jsonl）确认这两个字段**有真值**（胎温 54~97℃、
-    #    悬挂 0.0~0.3m）；而 tyre_press / tyre_wear 在格式 A 下**恒为 0**
-    #    （GT7 不广播），所以那两个**不许加** —— 加了只会让事件证据里
-    #    出现一堆 0，看着像有数据其实是假的。
-    "tyre_temp": "a",
-    "susp_height": "a",
-    # —— 格式 C 独有（GT7 1.68+）——
-    # 🔴 不加进这里，C 包跑出来的数据会被**静默丢弃**：recorder 落盘了、
-    #    FrameStore 也读得到，但白名单不认 → 存不进去 → 上层读到 None。
-    #    表现是"切了 C 包但界面上什么都没有"，而且不报错。
-    # 偏移与量纲见 gt7-recorder.py 的 TelemetrySample（实测 GT7 1.72）：
-    #   转向角 ±0.17 rad、轴距 2.89~2.91 m、组别是 ASCII 字符串。
-    "steer_angle_l": "n",
-    "steer_angle_r": "n",
-    "wheel_base": "n",
-    "car_category": "s",
-    # —— 格式 B/C 共有 ——
-    # 游戏直接给的加速度（m/s²）与方向盘转角（rad）。g_force 已经用它们
-    # 代替了速度差分，但原值也要留着：复盘时想区分「游戏算的」和
-    # 「我们差分出来的」只有原值能对账。
-    "sway": "n",
-    "surge": "n",
-    "steer_wheel": "n",
-    # —— 格式 C 独有：四轮路面材质（"TTTT" / "TCTC" / "GGGG"）——
-    # 压路肩/出界事件全靠它，丢了就等于没有这个能力。
-    "surface": "s",
-    "has_coords": "b",
-    "layout": "s",
-}
+_FRAME_COL_KIND = storage.FRAME_COL_KIND
 _FRAME_FIELDS = frozenset(_FRAME_COL_KIND)
 
 # 「代码读了、但没存」的字段名（进程级）。空 = 存储清单是完整的。
@@ -857,7 +913,7 @@ def resolve_session(target: Path) -> Path:
     归档后磁盘上只有 `X.jsonl.gz`，但书签 / 收藏 / 赛道库里存的还是 `X.jsonl`，
     直接判 exists() 会 404。这里补一次 .gz 尝试。
     """
-    if target.exists():
+    if target.exists() or not target.name.endswith(".jsonl"):
         return target
     gz = Path(str(target) + ".gz")
     return gz if gz.exists() else target
@@ -868,6 +924,8 @@ def glob_sessions(history_dir: Path) -> list[Path]:
     seen: dict[str, Path] = {}
     for pat in ("*.jsonl", "*.jsonl.gz"):
         for f in history_dir.glob(pat):
+            if f.is_symlink() or not f.is_file():
+                continue
             # 同一个场次若两份都在（归档中途被打断），以未压缩的那份为准
             key = session_stem(f.name)
             if key not in seen or not f.name.endswith(".gz"):
@@ -876,59 +934,69 @@ def glob_sessions(history_dir: Path) -> list[Path]:
                   reverse=True)
 
 
-def _safe_session(hist: Path, name: str) -> Path | None:
-    """把用户给的 `name` 落成 hist 之下的合法场次文件；不合法返回 None。
+_INVALID_ESCAPE = re.compile(r"%(?![0-9A-Fa-f]{2})")
 
-    🔴 为什么不能用 `str(target).startswith(str(hist))`（原来 8 处都这么写）：
-       前缀法是**字符串**比较，挡不住兄弟目录：
 
-           hist   = /opt/gt7/data
-           target = /opt/gt7/data_evil/leak.jsonl
-           "/opt/gt7/data_evil/leak.jsonl".startswith("/opt/gt7/data") → True
-
-       正确做法是 `relative_to()`：它按**路径分量**逐段比较，
-       `data_evil` 不是 `data` 的子目录，直接抛 ValueError。
-
-    三道叠加（任意一道单独都不够）：
-      1. `relative_to(hist)` 做**真正的边界判断** —— 这是唯一不能省的一道。
-         它按路径分量比较，挡住 `data_evil` 这类同前缀兄弟目录；
-         resolve 之后也比，所以符号链接指到外面同样拦得住。
-      2. `is_session_file` 要求 `.jsonl` / `.jsonl.gz` 后缀 ——
-         `../../etc/passwd` 这种即使位置恰好落在 hist 内也过不了。
-      3. `is_file()` 要求真存在且是普通文件，挡掉目录 / 设备文件。
-
-    ⚠️ **故意不在这里做 `Path(name).name` 剥离**（虽然那样看起来更"安全"）：
-       把 `linkdir/leak.jsonl` 剥成 `leak.jsonl` 会让"符号链接目录指到外面"
-       这条攻击面**在到达 relative_to 之前就被抹平**，于是 relative_to 变成
-       永远不会失败的死代码，测试也测不出它坏了。
-       剥离的责任在调用方（路径段入口已经用 `Path(seg[4]).name`），
-       这里只负责回答"这个路径能不能出 hist"。
-
-    找不到文件返回 None，而不是抛异常：调用方一律回 404，
-    404 不会泄露"这个文件存不存在"。
-    """
-    raw = str(name or "").strip()
-    if not raw:
-        return None
-    # 空字节：Windows 会抛 ValueError、POSIX 会截断 —— 一律拒
-    if "\x00" in raw:
-        return None
+def _session_segment(segment: str) -> str:
+    """仅用于尚未解码的单个路径段。查询参数、JSON 和磁盘文件名已经是原文。"""
+    if _INVALID_ESCAPE.search(segment):
+        raise storage.StorageError("invalid_name", "场次文件名转义错误", 404)
     try:
-        # 反斜杠统一成正斜杠：Windows 上 `..\x` 与 `../x` 等价，
-        # 但 Path 只认前者为分隔符，混用会被当成普通文件名字符。
-        cand = hist / raw.replace("\\", "/")
-        cand = resolve_session(cand)
-        cand = cand.resolve()
-        hist_res = hist.resolve()
+        name = unquote(segment, errors="strict")
+    except UnicodeDecodeError as exc:
+        raise storage.StorageError("invalid_name", "场次文件名编码错误", 404) from exc
+    storage.canonical(name)
+    return name
+
+
+def _safe_session(hist: Path, name: str) -> Path | None:
+    """名字须是单个文件名。真实父目录必须等于指定根目录，拒绝链接和非普通文件。"""
+    try:
+        storage.canonical(name)
+        if hist.is_symlink() or getattr(hist, "is_junction", lambda: False)():
+            return None
+        root = hist.resolve()
+        target = resolve_session(root / name)
+        if (not is_session_file(target) or target.is_symlink() or not target.is_file()
+                or target.resolve().parent != root):
+            return None
+        return target
     except (OSError, ValueError, RuntimeError):
         return None
-    try:
-        cand.relative_to(hist_res)          # ← 真正的边界判断
-    except ValueError:
-        return None
-    if not is_session_file(cand) or not cand.is_file():
-        return None
-    return cand
+
+
+def _attachment(name: str) -> str:
+    """同时兼容只认 ASCII 的客户端和支持 RFC 5987 的浏览器。"""
+    fallback = re.sub(r"[^A-Za-z0-9._ -]", "_", name)
+    return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
+def _open_download(hist: Path, name: str):
+    """按原书签打开，归档恰好发生在检查与 open 之间时再解析一次。"""
+    def opener(filename, flags):
+        return os.open(filename, flags | getattr(os, "O_NOFOLLOW", 0)
+                       | getattr(os, "O_NONBLOCK", 0))
+
+    for _ in range(2):
+        target = _safe_session(hist, name)
+        if target is None:
+            continue
+        try:
+            stream = open(target, "rb", opener=opener)
+        except FileNotFoundError:
+            continue
+        try:
+            st = os.fstat(stream.fileno())
+            storage.snapshot(st)
+            if os.path.samestat(st, target.lstat()):
+                return stream, target.name, st.st_size
+        except FileNotFoundError:
+            pass
+        except Exception:
+            stream.close()
+            raise
+        stream.close()
+    raise storage.StorageError("not_found", "场次文件不存在", 404)
 
 
 def _parse_frames(path: Path) -> tuple[dict, FrameStore]:
@@ -967,27 +1035,31 @@ def _parse_frames(path: Path) -> tuple[dict, FrameStore]:
             return
         if flags[key] is False:
             return
-        if flags[key] is None:
-            flags[key] = isinstance(v, int)
+        # 即使第一帧恰好是整数，后续的亚秒时间戳和小数油量也必须保留。
+        flags[key] = isinstance(v, int)
 
     with open_session(path) as fh:          # .jsonl.gz 归档也能读
         for line in fh:
-            # 🔴 正在录制的场次：最后一行可能是**写了一半**的。
-            #    记录器每帧 `fh.write(json.dumps(...) + "\n")`，所以
-            #    「最后一行没有换行符」= 还没写完 → 必须丢掉。
-            #    不丢的后果是灾难性的：`json.loads` 抛 JSONDecodeError，
-            #    被 _load_frames 的 except 兜住之后返回 **空 store**，
-            #    于是整场（20 万帧）在页面上显示成 0 帧、接口报「帧加载失败」。
-            #    实测：末尾截断 60 字节 → frames 4183 → 0。
-            if not line.endswith("\n"):
-                break
             if not line.strip():
                 continue
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                if not line.endswith("\n"):  # 仅忽略仍在追加的残缺尾行
+                    break
+                raise
+            if not isinstance(d, dict):
+                raise ValueError("场次行必须是 JSON 对象")
             if is_header:
-                header = json.loads(line)
+                header = d
                 is_header = False
                 continue
-            d = json.loads(line)
+            # 旧文件可能含字符串 "false" 或 "2"。用协议范围外的标记保留冲突，
+            # 避免列化丢掉一边后，另一边单独成为可信的暂停证据。
+            if (d.get("paused") not in (None, False, True)
+                    or (d.get("flags") is not None and type(d["flags"]) not in (int, float))):
+                d["paused"] = None
+                d["flags"] = -1
             fields |= d.keys()
             for k, kind in _FRAME_COL_KIND.items():
                 v = d.get(k, _ABSENT)
@@ -1053,29 +1125,33 @@ def _parse_frames(path: Path) -> tuple[dict, FrameStore]:
                               nulls, absents, fields)
 
 
-def _load_frames(path: Path) -> tuple[dict, FrameStore]:
-    """读场次 jsonl（header + 全部帧），带 LRU 缓存（按 path + mtime/size 失效），
-    返回列式 FrameStore。
+def _file_version(path: Path) -> tuple:
+    """帧缓存、最快圈及持久索引共用的版本，包含物理路径和逻辑代次。"""
+    st = path.lstat()
+    root = path.parent.parent if path.parent.name == "_trash" else path.parent
+    state = storage.inspect_session(root, path)
+    version = (state.revision if state and state.pending is None else "")
+    return (os.path.normcase(str(path.resolve())), *storage.snapshot(st),
+            st.st_ctime_ns, version, _LAP_ALGORITHM)
 
-    🔴 缓存从 2 条提到 6 条 + 总帧数上限：历史场次之间来回切不再是每次冷解析
-    （一场 217k 帧冷解析约 10s，热路径亚秒级）。jsonl 落盘后不可变，
-    mtime+size 失效足够。dict 保持插入顺序 + 命中时 _frames_cache_touch 续命，
-    实现成真 LRU 而非 FIFO。
-    """
-    key = str(path)
+
+def _load_frames(path: Path) -> tuple[dict, FrameStore]:
+    """缓存完整快照。正在增长的文件允许读本次已完成的帧，但不回填旧版本。"""
     try:
-        st = path.stat()
-        sig = (st.st_mtime, st.st_size)
+        sig = _file_version(path)
     except OSError:
         return {}, FrameStore.empty()
+    key = sig[0]
     with _CACHE_LOCK:
         hit = _FRAMES_CACHE.get(key)
-        if hit and (hit[0], hit[1]) == sig:
-            _frames_cache_touch(key, hit)   # LRU 续命
+        if hit and hit[0] == sig:
+            _frames_cache_touch(key, hit)
             return hit[2], hit[3]
     try:
         header, store = _parse_frames(path)
-    except (OSError, json.JSONDecodeError, ValueError):
+        if not store or _file_version(path) != sig:
+            return header, store
+    except storage.READ_ERRORS:
         return {}, FrameStore.empty()
     with _CACHE_LOCK:
         # 🔴 覆盖写入前必须先 forget：同一路径被重新解析（正在录制的场次
@@ -1083,7 +1159,7 @@ def _load_frames(path: Path) -> tuple[dict, FrameStore]:
         #    帧数还留在 _CACHED_FRAMES_TOTAL 里 —— 计数只增不减，虚高到
         #    超过上限后 evict 会在每次冷解析前清空缓存，缓存退化成 1 场。
         _frames_cache_forget(key)
-        _FRAMES_CACHE[key] = (sig[0], sig[1], header, store)
+        _FRAMES_CACHE[key] = (sig, len(store), header, store)
         global _CACHED_FRAMES_TOTAL, _CACHED_BYTES_TOTAL
         _CACHED_FRAMES_TOTAL += len(store)
         _CACHED_BYTES_TOTAL += len(store) * _FRAME_BYTES_EST
@@ -1103,8 +1179,9 @@ def compare_session(path: Path, ref_lap_no: int | None = None,
     不能因为它挂掉影响详情页主体。
     """
     try:
-        _, grouped, _ = _valid_laps(path)
         _, store = _load_frames(path)
+        _, grouped, _ = _store_laps(store)
+        current = _current_lap(path, store) if store else None
         import gt7analysis
         # 赛车线抽稀在 gt7analysis.race_line 内部做（decimate=6）。
         # 🔴 不能在这里对每段各自 [::6]：分段后各自抽稀会把每段末尾
@@ -1112,7 +1189,8 @@ def compare_session(path: Path, ref_lap_no: int | None = None,
         # 圈分组走 _valid_laps 的记忆化结果，不再自己跑一遍 clean_laps。
         r = gt7analysis.analyze_compare(None, ref_lap_no=ref_lap_no,
                                         cur_lap_no=cmp_lap_no, grouped=grouped,
-                                        official=_official_laps(store) if store else None)
+                                        official=_official_laps(store) if store else None,
+                                        summaries=_lap_results(store, grouped, current) if store else {})
         return r
     except Exception as e:
         return {"error": str(e)}
@@ -1171,41 +1249,29 @@ def _read_json(path: Path, default: Any = None) -> Any:
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
-    """原子写 JSON，并对 Windows 的瞬时共享冲突重试。
-
-    🔴 直接 write_text 有两个问题：
-      ① 写到一半崩溃会留下半截 JSON，下次读出来是空库
-         （用户的赛道标注/设置全没了）；
-      ② Windows 上目标文件被别的线程短暂打开时，创建/替换会抛
-         PermissionError（共享冲突）—— 这类冲突几十毫秒就消失。
-    os.replace 在同一文件系统内是原子的，配合重试就能两头兼顾。
-    """
-    import time as _t
-    tmp = path.with_name(path.name + ".tmp")
-    payload = json.dumps(data, ensure_ascii=False, indent=1)
-    last: Exception | None = None
-    for i in range(4):
-        try:
-            tmp.write_text(payload, encoding="utf-8")
-            os.replace(tmp, path)
-            return
-        except PermissionError as e:
-            last = e
-            _t.sleep(0.03 * (i + 1))
-        except OSError as e:
-            last = e
-            _t.sleep(0.03 * (i + 1))
-    if last:
-        raise last
+    storage.write_json(path, data, durable=path.name != "session_index.json")
 
 
 def load_settings(history_dir: Path) -> dict[str, Any]:
     """全局设置（data/settings.json）。"""
-    return _read_json(history_dir / "settings.json")
+    obj = _read_json(history_dir / "settings.json")
+    return obj if isinstance(obj, dict) else {}
 
 
-def save_settings(history_dir: Path, settings: dict[str, Any]) -> None:
-    _atomic_write_json(history_dir / "settings.json", settings)
+def _edit_thresholds(hist: Path, changes: dict) -> dict:
+    with storage.directory_lock(hist):
+        path = hist / "settings.json"
+        settings = storage._json_object(path)
+        current = settings.setdefault("event_thresholds", {})
+        if not isinstance(current, dict):
+            raise storage.StorageError("bad_metadata", "事件阈值格式错误，未更改")
+        for key, value in changes.items():
+            if value is None:
+                current.pop(key, None)
+            else:
+                current[key] = value
+        _atomic_write_json(path, settings)
+        return current
 
 
 # —— B3：事件阈值（运行时可调，不用改源码重启）——
@@ -1266,14 +1332,10 @@ def _threshold_overrides(history_dir: Path) -> dict[str, float]:
     return {k: v for k, v in eff.items() if defaults.get(k) != v}
 
 
-def _threshold_fingerprint(history_dir: Path) -> str:
-    """阈值指纹 —— 塞进 memo key。
-
-    🔴 不加这个，改完阈值再打开事件卡会**看到旧结果**：_events_compute 按
-       ("events", lap_no) 记忆化，键不变就永远命中缓存，用户会以为"改了没用"。
-    """
+def _threshold_fingerprint(history_dir: Path, overrides=None) -> str:
+    """使用检测器的同一份阈值快照生成缓存键，避免修改设置时读到两个版本。"""
     import hashlib
-    eff = event_thresholds(history_dir)
+    eff = _threshold_overrides(history_dir) if overrides is None else overrides
     blob = json.dumps(eff, sort_keys=True, ensure_ascii=False).encode("utf-8")
     return hashlib.sha1(blob).hexdigest()[:12]
 
@@ -1282,8 +1344,37 @@ def load_session_meta(history_dir: Path) -> dict[str, Any]:
     return _read_json(history_dir / "sessions_meta.json")
 
 
-def save_session_meta(history_dir: Path, meta: dict[str, Any]) -> None:
-    _atomic_write_json(history_dir / "sessions_meta.json", meta)
+def _annotation_version(path: Path) -> tuple:
+    state = storage.inspect_session(path.parent, path)
+    if state and state.pending:
+        raise storage.StorageError("pending", "场次正在变更，请稍后再试")
+    if state and state.phase == "OPEN":
+        # 活场追加数据不影响标注。仍核对文件身份，以免退出或更换场次后写错对象。
+        return (state.session_id, state.revision, *storage.snapshot(path.lstat())[:2])
+    return _file_version(path)
+
+
+def _edit_session_meta(path: Path, field: str, value: Any, *, version: tuple) -> None:
+    """慢速的录像探测在锁外完成，提交时只修改目标场次的单个字段。"""
+    hist = path.parent
+    key = storage.canonical(path.name)
+    with storage.directory_lock(hist):
+        try:
+            current = _annotation_version(path)
+        except FileNotFoundError:
+            current = None
+        if current != version:
+            raise storage.StorageError("changed", "场次已变化，请刷新后再试")
+        data = hist / "sessions_meta.json"
+        meta = storage._json_object(data)
+        row = storage.annotation(meta, key)
+        if value is None:
+            if row is None:
+                return
+            row.pop(field, None)
+        else:
+            meta.setdefault(key, {})[field] = value
+        _atomic_write_json(data, meta)
 
 
 # ---------------------------------------------------------------------------
@@ -1322,7 +1413,8 @@ def session_start_epoch(path: Path) -> float | None:
 
 def _video_entry(history_dir: Path, name: str) -> dict[str, Any]:
     canon = session_stem(name) + ".jsonl"
-    return (load_session_meta(history_dir).get(canon) or {}).get("video") or {}
+    meta = load_session_meta(history_dir)
+    return (meta.get(canon) or meta.get(canon + ".gz") or {}).get("video") or {}
 
 
 def probe_video_start(file: str) -> dict[str, Any]:
@@ -1408,25 +1500,69 @@ _TRACK_MATCH_TOL = 0.05
 # 随之废弃移除。赛道识别结果改存 data/tracks.json（见 session_track / load_tracks）。
 
 
-def load_tracks(history_dir: Path) -> dict[str, Any]:
-    empty = {"next_id": 1, "tracks": [], "sessions": {}}
-    data = _read_json(history_dir / "tracks.json", empty)
-    if not isinstance(data, dict):
-        return empty
-    data.setdefault("next_id", 1)
-    data.setdefault("tracks", [])
-    data.setdefault("sessions", {})
+def load_tracks(history_dir: Path, *, for_update: bool = False) -> dict[str, Any]:
+    def valid_id(value):
+        # 旧版字符串 ID 仍可用于展示。分配数值 ID 时须先确认整库使用相同格式。
+        if type(value) is int:
+            return value > 0
+        return not for_update and isinstance(value, str) and bool(value)
+
+    data = storage._json_object(history_dir / "tracks.json")
+    tracks = data.setdefault("tracks", [])
+    rows = data.setdefault("sessions", {})
+    next_id = data.setdefault("next_id", 1)
+    if (not isinstance(tracks, list) or not isinstance(rows, dict)
+            or type(next_id) is not int or next_id < 1
+            or any(not isinstance(t, dict) or not valid_id(t.get("id")) for t in tracks)
+            or len({t["id"] for t in tracks}) != len(tracks)
+            or any(not isinstance(r, dict) or not valid_id(r.get("track_id"))
+                   for r in rows.values())):
+        raise storage.StorageError("bad_metadata", "赛道库格式错误，未更改")
     return data
 
 
 def save_tracks(history_dir: Path, data: dict[str, Any]) -> None:
-    """原子写：先写 .tmp 再 os.replace。
-
-    🔴 直接 write_text 有两个问题：① 写到一半崩溃会留下半截 JSON，
-       下次读出来是空库（用户的赛道标注全没了）；② 并发读可能读到
-       半截内容。os.replace 在同一文件系统内是原子的。
-    """
+    """持久化调用者在当前目录锁内重读、更新的赛道库。"""
     _atomic_write_json(history_dir / "tracks.json", data)
+
+
+def _confirm_track(track: dict, name: str | None = None) -> None:
+    if name is not None:
+        track["name"] = name
+        track.pop("course_candidates", None)
+    track.update(verified=True, auto_named=False)
+
+
+def _edit_track(hist: Path, tid: int, action: str, name: str | None = None) -> dict:
+    """赛道操作的读、检查和写入共用目录锁，HTTP 收发在锁外。"""
+    with storage.directory_lock(hist):
+        lib = load_tracks(hist, for_update=True)
+        track = next((t for t in lib["tracks"] if t["id"] == tid), None)
+        if track is None:
+            raise storage.StorageError("not_found", "track not found", 404)
+        if action == "delete":
+            if any(s.get("track_id") == tid for s in lib["sessions"].values()):
+                raise storage.StorageError("in_use", "该赛道还挂着场次，不能删除")
+            lib["tracks"].remove(track)
+            result = {"deleted": True}
+        elif action == "restore":
+            _restore_track(track)
+            result = {"archived": False}
+        elif action == "rename":
+            _confirm_track(track, name)
+            result = {"name": name, "hint": "已保存，同赛道所有场次一起生效"}
+        elif action == "confirm":
+            _confirm_track(track)
+            result = {"verified": True}
+        else:
+            raise ValueError(action)
+        save_tracks(hist, lib)
+    return {"ok": True, "id": tid, **result}
+
+
+def _restore_track(track: dict) -> None:
+    for field in ("archived", "archived_at", "archived_reason"):
+        track.pop(field, None)
 
 
 def _file_sig(stat: "os.stat_result") -> list:
@@ -1441,15 +1577,7 @@ def _file_sig(stat: "os.stat_result") -> list:
     return [int(stat.st_mtime), int(stat.st_size)]
 
 
-def _session_file_sig(path: Path) -> list | None:
-    """取文件当前快照；读不到返回 None（当作「无法判断」，保守不失效）。"""
-    try:
-        return _file_sig(path.stat())
-    except OSError:
-        return None
-
-
-def _gc_empty_tracks(lib: dict[str, Any]) -> int:
+def _gc_empty_tracks(lib: dict[str, Any], *, previous_id: int | None = None) -> int:
     """把「一场都不挂」的赛道自动归档（不删除，可恢复），返回归档条数。
 
     🔴 空壳赛道只会由「映射被作废重算」产生：原本挂在它名下的场次发现是在
@@ -1468,6 +1596,8 @@ def _gc_empty_tracks(lib: dict[str, Any]) -> int:
             used.add(tid)
     n = 0
     for t in lib.get("tracks", []):
+        if previous_id is not None and t["id"] != previous_id:
+            continue
         if t["id"] not in used and not t.get("archived"):
             t["archived"] = True
             t["archived_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
@@ -1476,46 +1606,10 @@ def _gc_empty_tracks(lib: dict[str, Any]) -> int:
     return n
 
 
-def _first_car_code(path: Path) -> int:
-    """轻量读场次首帧的 car_code（车型码，用于列表展示）。
-
-    只读文件头几行，避免扫描整个 jsonl。首帧可能在菜单态
-    （car_code 或为 0），此处尽力而为，没读到返回 0。
-    """
-    try:
-        with open_session(path, "r") as fh:   # 归档后的 .jsonl.gz 一样读
-            fh.readline()                     # 跳过 header
-            for _ in range(40):               # 最多看 40 帧
-                line = fh.readline()
-                if not line:
-                    break
-                line = line.strip()
-                if not line:
-                    continue
-                f = json.loads(line)
-                c = f.get("car_code") or 0
-                if c > 0:
-                    return c
-    except (OSError, json.JSONDecodeError, ValueError):
-        pass
-    return 0
-
-
-# 场次最快圈缓存：列表页每次刷新都要问每个文件的最快圈，
-# 整包解析太重，这里只流式扫 (lap, t) 两个字段；文件没变直接命中。
-_BEST_LAP_CACHE: dict[tuple[float, int], float | None] = {}
-
-
-# —— 场次索引：把「最快圈」落盘，跨重启复用 ——
-#
-# 🔴 为什么必须落盘：列表页要为每个场次显示「最快圈」，而最快圈可能在
-#    任意一帧 —— `_best_lap_of` 只能把整个 jsonl 解析一遍。实测服务器上
-#    72 个场次 / 520MB，冷启动 **25 秒**；而 `_BEST_LAP_CACHE` 是进程内的，
-#    容器一重启就全丢 —— 于是每次部署/重启后第一次点「历史场次」都要
-#    白屏转圈 25 秒（用户报的就是这个现象）。
-#
-#    按 (mtime, size) 把结果存进 data/session_index.json：文件没变就直接
-#    查表，变了才重算。索引本身几十 KB，读写都是一次性的小 JSON。
+# 版本 1 的索引可能已经受跨场缓存污染。只读完整扫描成功的版本 2 记录。
+_BEST_LAP_CACHE: dict[tuple, storage.Scan] = {}
+_INDEX_SCHEMA = 2
+_LAP_ALGORITHM = 3
 _SESSION_INDEX_NAME = "session_index.json"
 _INDEX_LOCK = threading.RLock()
 _INDEX_MEM: dict[Path, dict[str, dict[str, Any]]] = {}
@@ -1532,51 +1626,65 @@ def _index_of(history_dir: Path) -> dict[str, dict[str, Any]]:
         if got is not None:
             return got
         raw = _read_json(key / _SESSION_INDEX_NAME, {})
-        rows = raw.get("sessions") if isinstance(raw, dict) else None
+        rows = (raw.get("sessions") if isinstance(raw, dict)
+                and raw.get("schema") == _INDEX_SCHEMA else None)
         _INDEX_MEM[key] = rows if isinstance(rows, dict) else {}
         return _INDEX_MEM[key]
 
 
-def _index_put(path: Path, best: float | None) -> None:
-    """记一条并落盘。写失败不影响功能（下次重算而已），所以静默。"""
+def _write_index(hist: Path, rows: dict) -> None:
     try:
-        st = path.stat()
-    except OSError:
-        return
-    hist = path.parent
-    # 🔴 写盘必须留在锁内：早先把 snapshot 取出来、锁外写，两个线程交错时
-    #    「先取到少条目的那个」后落盘，会把另一个线程刚算好的条目覆盖掉
-    #    （下次重算，但预热就白做了）。索引只有几十 KB，锁内写代价可忽略。
+        _atomic_write_json(hist / _SESSION_INDEX_NAME,
+                           {"schema": _INDEX_SCHEMA, "sessions": rows})
+    except storage.READ_ERRORS:
+        pass  # 索引只是缓存，只读卷也能浏览
+
+
+def _index_put(path: Path, sig: tuple, scan: storage.Scan) -> None:
     with _INDEX_LOCK:
-        rows = _index_of(hist)
+        if _file_version(path) != sig:
+            return
+        rows = _index_of(path.parent)
         rows[path.name] = {
-            "m": round(st.st_mtime, 3), "s": st.st_size, "best": best,
+            "m": round(sig[3] / 1e9, 3), "s": sig[4], "best": scan.best,
+            "signature": list(sig), "algorithm": _LAP_ALGORITHM,
+            "status": scan.status, "car_code": scan.car_code,
         }
-        try:
-            _atomic_write_json(hist / _SESSION_INDEX_NAME,
-                               {"schema": 1, "sessions": dict(rows)})
-        except OSError:
-            pass
+        _write_index(path.parent, rows)
 
 
-def _index_lookup(path: Path, st: Any) -> tuple[bool, float | None]:
-    """索引里有没有这个文件的当前版本。返回 (命中?, best)。"""
-    hist = path.parent
-    try:
-        rows = _index_of(hist)
-    except OSError:
-        return False, None
-    row = rows.get(path.name)
-    if not isinstance(row, dict):
-        return False, None
-    # 🔴 用 mtime + size 双判据：只看 mtime 会被「同一秒内改写」骗过，
-    #    只看 size 会被「等长覆盖」骗过。活场文件还在增长，两个都会变。
-    if row.get("m") != round(st.st_mtime, 3) or row.get("s") != st.st_size:
-        return False, None
+def _index_lookup(path: Path, sig: tuple) -> storage.Scan | None:
+    with _INDEX_LOCK:
+        row = _index_of(path.parent).get(path.name)
+    if (not isinstance(row, dict) or row.get("algorithm") != _LAP_ALGORITHM
+            or row.get("signature") != list(sig) or type(row.get("car_code")) is not int):
+        return None
     best = row.get("best")
-    if best is not None and not isinstance(best, (int, float)):
-        return False, None
-    return True, best
+    status = row.get("status")
+    if status == "valid" and type(best) in (int, float) and 20 <= best < 1e10:
+        return storage.Scan(status, best, row["car_code"])
+    if status == "no_complete_lap" and best is None:
+        return storage.Scan(status, None, row["car_code"])
+    return None
+
+
+def _invalidate_session(hist: Path, name: str) -> None:
+    key = storage.canonical(name)
+    for folder in (hist, hist / "_trash"):
+        names = (key, key + ".gz")
+        paths = {os.path.normcase(str((folder / n).resolve())) for n in names}
+        with _CACHE_LOCK:
+            for p in paths:
+                _frames_cache_forget(p)
+            for sig in list(_BEST_LAP_CACHE):
+                if sig[0] in paths:
+                    del _BEST_LAP_CACHE[sig]
+        with _INDEX_LOCK:
+            rows = _index_of(folder)
+            if any(n in rows for n in names):
+                for n in names:
+                    rows.pop(n, None)
+                _write_index(folder, rows)
 
 
 def warm_session_index(history_dir: Path, limit: int = 300) -> None:
@@ -1591,180 +1699,148 @@ def warm_session_index(history_dir: Path, limit: int = 300) -> None:
     except OSError:
         return
     for f in files:
+        if _JOBS.stopping.is_set():
+            break
         try:
             _best_lap_of(f)
         except Exception:
             continue
-        time.sleep(0.02)
+        _JOBS.stopping.wait(0.02)
+
+
+def _session_scan(path: Path) -> storage.Scan:
+    """列表只打开一次文件获取车型与最快圈，异常或变化中的结果不进索引。"""
+    try:
+        sig = _file_version(path)
+        with _CACHE_LOCK:
+            cached = _BEST_LAP_CACHE.get(sig)
+        if cached is not None:
+            return cached
+        scan = _index_lookup(path, sig)
+        if scan is None:
+            scan = storage.scan_session(path)
+            if not scan.complete or _file_version(path) != sig:
+                return scan if not scan.complete else storage.Scan("incomplete_read")
+            root = path.parent.parent if path.parent.name == "_trash" else path.parent
+            state = storage.inspect_session(root, path)
+            if state is not None and (state.phase == "OPEN" or state.pending is not None):
+                return scan
+            _index_put(path, sig, scan)
+        with _CACHE_LOCK:
+            if len(_BEST_LAP_CACHE) >= 1024:
+                del _BEST_LAP_CACHE[next(iter(_BEST_LAP_CACHE))]
+            _BEST_LAP_CACHE[sig] = scan
+        return scan
+    except storage.READ_ERRORS:
+        return storage.Scan("io_error")
 
 
 def _best_lap_of(path: Path) -> float | None:
-    """场次的最快有效圈（秒，圈跨度 ≥20s 才算，口径同 analyze_session）。"""
+    return _session_scan(path).best
+
+
+def _received_at(info: dict) -> float:
+    # 只有旧协议缺列时才能回退。显式的 0 或 null 不能凭帧时间判活。
+    rx = info.get("last_rx_t", info.get("t"))
+    return float(rx) if storage._number(rx) else 0.0
+
+
+def _recent_packet(rx: float) -> bool:
+    # 状态文件保留三位小数，允许最后一位舍入造成的微小超前。
+    return rx > 0 and -0.001 <= time.time() - rx <= 5
+
+
+def _active_file(history_dir: Path) -> str | None:
+    """实时展示用状态。旧录制器没有文件名时，只接受唯一的未登记候选。"""
+    status = getattr(globals().get("HUB"), "_status_path", history_dir / "status.json")
     try:
-        st = path.stat()
-    except OSError:
+        info = json.loads(status.read_text(encoding="utf-8"))
+        if not isinstance(info, dict) or info.get("recording") is not True:
+            return None
+        if not _recent_packet(_received_at(info)):
+            return None
+        name = info.get("active_file") or info.get("file")
+        if name:
+            storage.canonical(name)
+            path = history_dir / name
+            if not path.is_file() or path.is_symlink() or name.endswith(".gz"):
+                return None
+            state = storage.inspect_session(history_dir, path)
+            if state is not None:
+                if state.phase != "OPEN" or state.session_id != info.get("session_id"):
+                    return None
+            elif info.get("session_id") or storage._state(history_dir, name) is not None:
+                return None
+            return name
+        if info.get("session_id"):
+            return None
+        candidates = [p.name for p in history_dir.glob("*.jsonl")
+                      if p.is_file() and not p.is_symlink()
+                      and storage._state(history_dir, p.name) is None]
+        return candidates[0] if len(candidates) == 1 else None
+    except storage.READ_ERRORS:
         return None
-    key = (st.st_mtime, st.st_size)
-    with _CACHE_LOCK:
-        if key in _BEST_LAP_CACHE:
-            return _BEST_LAP_CACHE[key]
-    # 跨重启的持久化索引（见 _index_of 的说明）
-    hit, cached = _index_lookup(path, st)
-    if hit:
-        with _CACHE_LOCK:
-            _BEST_LAP_CACHE[key] = cached
-        return cached
-    best: float | None = None
-    cur: int | None = None
-    t0 = t_prev = 0.0
-    # 官方圈速：lap 变成 N 的首帧带着 N-1 的 last_lap_ms。
-    # 列表页的 best_lap_s 必须与详情页/对比/分段同一口径（否则
-    # 列表显示 30.0、详情显示 22.0）。
-    official: dict[int, float] = {}
-
-    def _close() -> None:
-        nonlocal best
-        if cur is not None and t_prev - t0 >= 20.0 \
-                and (best is None or t_prev - t0 < best):
-            best = round(t_prev - t0, 3)
-
-    try:
-        with open_session(path, "r") as fh:
-            fh.readline()                       # header 行
-            for line in fh:
-                try:
-                    f = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                lap = f.get("lap")
-                t = f.get("t") or 0.0
-                if not isinstance(lap, int) or lap <= 0 or lap >= 65000:
-                    continue
-                if lap != cur:                  # 换圈 = 上一圈结束
-                    if cur is not None:
-                        ms = f.get("last_lap_ms")
-                        if isinstance(ms, int) and 20_000 <= ms <= 3_600_000:
-                            official[cur] = ms / 1000.0
-                    _close()
-                    cur, t0 = lap, t
-                t_prev = t
-        _close()
-    except OSError:
-        return None
-    if official:
-        # 有官方值就用官方值（帧跨度会把暂停/进站算进去）
-        best = round(min(official.values()), 3)
-    with _CACHE_LOCK:
-        _BEST_LAP_CACHE[key] = best
-    _index_put(path, best)
-    return best
 
 
-def _is_anomalous(best) -> bool:
-    """异常场次：没有任何完成圈（best=None），或唯一圈 <20s（本应用口径 <20s 不算有效圈）。"""
-    return best is None or (isinstance(best, (int, float)) and best < 20)
+def _storage_phase(state: storage.State | None) -> str:
+    if state is None:
+        return "UNKNOWN"
+    return "PENDING" if state.pending is not None else state.phase
 
 
-def _recording_active(history_dir: Path) -> bool:
-    """借状态文件判断此刻是否正在录制，避免在 list_sessions 时把进行中的比赛误移进回收站。"""
-    st = history_dir / "status.json"
-    if not st.is_file():
-        return False
-    try:
-        p = json.loads(st.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    if not p.get("recording"):
-        return False
-    ts = p.get("t")
-    if not isinstance(ts, (int, float)):
-        return False
-    # 状态文件 20Hz 更新；10s 内无更新说明数据流已断（车关机/断开）
-    return (time.time() - float(ts)) < 10.0
+def _is_recording(path: Path) -> bool:
+    # 即使状态文件丢失或断线，也不能把 OPEN 文件的末圈当成正式参考。
+    state = storage.inspect_session(path.parent, path)
+    return state.phase == "OPEN" if state else path.name == _active_file(path.parent)
 
 
-def _move_session_to_trash(f: Path, history_dir: Path) -> bool:
-    """把单场 jsonl 移入 _trash，成功返回 True（回收站已有同名 / 失败返回 False）。"""
-    trash = history_dir / "_trash"
-    dest = trash / f.name
-    if dest.exists():
-        return False
-    try:
-        trash.mkdir(exist_ok=True)
-        f.rename(dest)
-        return True
-    except OSError:
-        return False
+def _mutation_target(folder: Path, name: str) -> Path:
+    target = _safe_session(folder, name)
+    if target is None:
+        raise storage.StorageError("not_found", "场次文件不存在", 404)
+    return target
 
 
-# 归档用**最快档**：一场 250MB，level 9 要几十秒，而 level 1 的压缩比
-# 只差一两个百分点（jsonl 的冗余主要在重复的键名上，一档就吃掉了）。
-_ARCHIVE_LEVEL = 1
-_ARCHIVE_CHUNK = 1 << 20
+def _trash_files(hist: Path) -> list[Path]:
+    trash = hist / "_trash"
+    if (not trash.is_dir() or trash.is_symlink()
+            or getattr(trash, "is_junction", lambda: False)()):
+        return []
+    return [p for p in trash.iterdir()
+            if is_session_file(p) and not p.is_symlink() and p.is_file()]
+
+
+def _change_session(root: Path, path: Path, action: str, revision: str | None = None,
+                    *, days: float = 30) -> storage.State | None:
+    change = storage.plan_change(root, path, action, revision)
+    result = storage.commit_change(change, days=days)
+    _invalidate_session(root, path.name)
+    return result
 
 
 def archive_session(f: Path) -> bool:
-    """把一场就地压缩成 `X.jsonl.gz`（无损），成功返回 True。
-
-    🔴 先写 `.gz.tmp` 再 `os.replace`：压缩一场要几秒，中途崩了不能留下
-       半截 .gz 让人以为归档成功了（那是**数据丢失**级别的错觉）。
-    🔴 压完确认真的变小了才删原件 —— 否则宁可保持原样。
-    🔴 删原件前把该场次的解析缓存清掉：缓存条目的键是老路径，留着会让
-       后续请求去读一个已经不存在的文件。
-    """
-    f = Path(f)
-    if f.name.endswith(".gz") or not f.exists():
-        return False
-    gz = Path(str(f) + ".gz")
-    if gz.exists():
-        return False
-    tmp = Path(str(gz) + ".tmp")
+    """只压缩具有关闭凭证且逐字节校验通过的文件。"""
     try:
-        src_size = f.stat().st_size
-        with f.open("rb") as src, \
-                gzip.open(tmp, "wb", compresslevel=_ARCHIVE_LEVEL) as dst:
-            shutil.copyfileobj(src, dst, _ARCHIVE_CHUNK)
-        if not tmp.exists() or tmp.stat().st_size >= src_size:
-            tmp.unlink(missing_ok=True)
-            return False
-        os.replace(tmp, gz)
-        with _CACHE_LOCK:
-            _frames_cache_forget(str(f))
-            _frames_cache_forget(str(gz))
-        f.unlink()
+        _change_session(f.parent, f, "archive")
         return True
-    except (OSError, EOFError, gzip.BadGzipFile):
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+    except storage.READ_ERRORS:
         return False
 
 
 _ARCHIVE_SWEEP_LOCK = threading.Lock()
-_ARCHIVE_SWEEPING = False
 
 
-def _kick_archive_sweep(history_dir: Path, live: bool) -> None:
+def _kick_archive_sweep(history_dir: Path) -> None:
     """在后台线程跑一次归档巡检（不阻塞列表页，也不并发跑第二遍）。"""
-    global _ARCHIVE_SWEEPING
+    if _JOBS.stopping.is_set():
+        return
     days = load_settings(history_dir).get("archive_after_days", 1)
     try:
         days = float(days or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         days = 0
-    if days <= 0 or _ARCHIVE_SWEEPING:
-        return
-
-    def _run():
-        global _ARCHIVE_SWEEPING
-        try:
-            sweep_archive(history_dir, days, live=live)
-        finally:
-            _ARCHIVE_SWEEPING = False
-
-    _ARCHIVE_SWEEPING = True
-    threading.Thread(target=_run, daemon=True).start()
+    if days > 0 and math.isfinite(days):
+        _JOBS.start("archive-sweep", sweep_archive, history_dir, days)
 
 
 # 赛道识别后台补：与归档 sweep 同一思路（不阻塞列表页、不并发跑第二遍）。
@@ -1782,18 +1858,24 @@ def _kick_track_identify_sweep(history_dir: Path, paths: list[Path]) -> None:
     「未知赛道」，刷新即有名）。
     """
     global _TRACK_IDENT_RUNNING
-    if _TRACK_IDENT_RUNNING:
+    if _TRACK_IDENT_RUNNING or _JOBS.stopping.is_set():
         return
-    pending = [p for p in paths if p and p.exists()]
+    pending = []
+    for p in paths:
+        state = storage.inspect_session(history_dir, p)
+        if _storage_phase(state) == "CLOSED":
+            pending.append((p, state.revision))
     if not pending:
         return
 
     def _run() -> None:
         global _TRACK_IDENT_RUNNING
         try:
-            for p in pending:
+            for p, revision in pending:
+                if _JOBS.stopping.is_set():
+                    break
                 try:
-                    session_track(p)
+                    session_track(p, expected_revision=revision)
                 except Exception:
                     # 单场失败不影响其他场（识别是增值功能，不阻断列表）。
                     continue
@@ -1804,35 +1886,30 @@ def _kick_track_identify_sweep(history_dir: Path, paths: list[Path]) -> None:
         if _TRACK_IDENT_RUNNING:
             return
         _TRACK_IDENT_RUNNING = True
-    threading.Thread(target=_run, daemon=True).start()
+    if not _JOBS.start("track-identify", _run):
+        _TRACK_IDENT_RUNNING = False
 
 
-def sweep_archive(history_dir: Path, days: float,
-                  live: bool = False) -> int:
-    """把超过 `days` 天没动过的场次压成 .jsonl.gz，返回本次归档了几场。
-
-    🔴 正在录制的那场绝不碰（近 20s 内还有写入）：记录器还在往里追加，
-       压出来是半截，而且 .jsonl 被删后记录器会写进一个不存在的文件。
-    🔴 days <= 0 = 不自动归档（只想手动归档时用）。
-    """
-    if days <= 0:
+def sweep_archive(history_dir: Path, days: float) -> int:
+    """修改时间只筛选归档年龄，文件是否可操作由关闭记录决定。"""
+    if days <= 0 or not math.isfinite(days):
         return 0
     cutoff = time.time() - days * 86400.0
     done = 0
     with _ARCHIVE_SWEEP_LOCK:
         for f in glob_sessions(history_dir):
-            if f.name.endswith(".gz"):
-                continue
+            if _JOBS.stopping.is_set():
+                break
             try:
-                st = f.stat()
-            except OSError:
-                continue
-            if st.st_mtime > cutoff:
-                continue
-            if live and (time.time() - st.st_mtime) < 20.0:
-                continue
-            if archive_session(f):
+                if f.name.endswith(".gz") or f.stat().st_mtime > cutoff:
+                    continue
+                state = storage.inspect_session(history_dir, f)
+                if state is None or state.phase != "CLOSED" or state.pending is not None:
+                    continue
+                _change_session(history_dir, f, "auto_archive", state.revision, days=days)
                 done += 1
+            except storage.READ_ERRORS as exc:
+                storage.LOG.warning("跳过自动归档 %s: %s", f.name, exc)
     return done
 
 
@@ -1875,8 +1952,9 @@ def list_sessions(history_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
 
     meta = load_session_meta(history_dir)
     csv_path = str(history_dir / "cars.csv")
-    tpl = load_settings(history_dir).get(
-        "session_name_template", DEFAULT_NAME_TEMPLATE)
+    settings = load_settings(history_dir)
+    tpl = settings.get("session_name_template", DEFAULT_NAME_TEMPLATE)
+    auto_trash = settings.get("auto_trash_enabled") is True
     # 赛道识别结果（缓存映射）：只读 tracks.json 的 sessions 映射，
     # 🔴 绝不在列表页触发识别本身——那要解析整场 jsonl。
     _lib = load_tracks(history_dir)
@@ -1885,12 +1963,10 @@ def list_sessions(history_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
     # 且不臆造官方名——圈长不在内置库的赛道无法可靠猜名）。
     _track_lens = {t["id"]: (t.get("ref_len_m") or 0) for t in _lib["tracks"]}
     sessions = []
-    # 是否正在录制（一次判定，循环内复用）——用于保护活场不被自动归档
-    live = _recording_active(history_dir)
-    now = time.time()
+    active_name = _active_file(history_dir)
     # 归档（老场次压缩成 .jsonl.gz）在**后台**跑：压一场 250MB 要几秒，
     # 放进列表页的请求里会让页面卡住。
-    _kick_archive_sweep(history_dir, live)
+    _kick_archive_sweep(history_dir)
     # 缺赛道识别的场次：收集起来，循环结束后在后台线程补（不阻塞列表响应）。
     missing_track: list[Path] = []
     # 已映射、但文件快照对不上（当时是在半截/活场文件上识别的）→ 也送去重算。
@@ -1902,14 +1978,32 @@ def list_sessions(history_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
             # 🔴 收藏 / 改名 / 赛道库的键都是**未压缩**那个名字（X.jsonl）——
             #    归档只是换了后缀，用真名去查会查不到，收藏和自定义名就丢了。
             canon = session_stem(f.name) + ".jsonl"
-            m = meta.get(canon) or meta.get(f.name) or {}
+            m = meta.get(canon) or meta.get(canon + ".gz") or {}
             import gt7analysis
             # 🔴 `car_code` 必须**也**出现在列表里：赛道工程师（Coach）用它做
             #    "是不是同一辆车"的判据 —— 数字相等即可，不依赖 `cars.csv`
             #    查表命中。只给 `car_name` 的话，车型表没命中时本场与候选场
             #    都是空串 → 过滤被跳过 → 静默跨车采用历史参考圈（拿慢车的
             #    最快圈去量快车，delta 会退化成一个恒定的 +8 秒）。
-            car_code = _first_car_code(f)
+            state = storage.inspect_session(history_dir, f)
+            if state and len(parts) == 3:
+                # 新录制的 UUID 仅用于文件身份。旧赛道名中的下划线保持原样。
+                parts[2] = parts[2].removesuffix("_" + state.session_id)
+            closed = state is not None and state.pending is None and state.phase == "CLOSED"
+            scan = _session_scan(f)
+            candidate = closed and scan.status == "no_complete_lap" and not state.keep_restored
+            if candidate and auto_trash:
+                try:
+                    _change_session(history_dir, f, "auto_trash", state.revision)
+                    continue
+                except storage.READ_ERRORS as exc:
+                    storage.LOG.warning("跳过自动移入 %s: %s", f.name, exc)
+                    if getattr(exc, "code", "") == "has_lap":
+                        # 复验与索引矛盾时也要修复展示，不能持续把有效圈列作候选。
+                        _invalidate_session(history_dir, f.name)
+                        scan = _session_scan(f)
+                        candidate = False
+            car_code = scan.car_code
             # 🔴 一次查全（车名 + 品牌 + 组别）：三张内置表 + cars.csv 只读一次。
             car_info = gt7analysis.car_info_of(car_code, csv_path)
             car_name = car_info["name"]
@@ -1918,14 +2012,8 @@ def list_sessions(history_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
             tod = (parts[1] if len(parts) > 1 else "")[:6]
             time_str = (f"{ts[4:6]}-{ts[6:8]} {tod[:2]}:{tod[2:4]}"
                         if len(ts) >= 8 and len(tod) >= 4 else "")
-            best = _best_lap_of(f)
-            anomalous = _is_anomalous(best)
-            # 异常场次（菜单/停车场/刚点火残片：无完成圈或唯一圈 <20s）直接归档到
-            # 回收站，可恢复；但「正在录制且文件近 20s 内被写入」的活场不挪动，
-            # 否则会把刚开跑、还没跑完一圈的比赛误判并移位。
-            if anomalous and not (live and (now - stat.st_mtime) < 20.0):
-                if _move_session_to_trash(f, history_dir):
-                    continue
+            best = scan.best
+            anomalous = scan.status == "no_complete_lap"
             entry = {
                 "file": f.name,
                 "timestamp": parts[0] if parts else "",
@@ -1951,14 +2039,18 @@ def list_sessions(history_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                 # 外部消费者（赛道工程师）靠它挑出「当前这场」去取参考圈，
                 # 否则只能靠 modified 猜——猜错就会拿上一场的参考圈去对齐这一场，
                 # 而且是静默错。live 是场次级判断，所以同一时刻至多一条为 true。
-                "live": bool(live and (now - stat.st_mtime) < 20.0),
+                "live": f.name == active_name and not closed,
+                "storage_state": _storage_phase(state),
+                "revision": state.revision if state else None,
+                "read_error": None if scan.complete else scan.status,
+                "auto_trash_candidate": candidate,
+                "keep_restored": bool(state and state.keep_restored),
                 # —— 用户标注 ——
                 "favorite": bool(m.get("favorite")),
                 "custom_name": m.get("custom_name") or "",
             }
             # 赛道自动识别结果（缓存命中才有；未识别为空串）
-            th = _lib["sessions"].get(canon) or _lib["sessions"].get(f.name) \
-                or {}
+            th = _lib["sessions"].get(canon) or _lib["sessions"].get(canon + ".gz") or {}
             tid = th.get("track_id")
             entry["track_name"] = _track_names.get(tid, "") if tid else ""
             if not entry["track_name"] and tid:
@@ -1966,19 +2058,11 @@ def list_sessions(history_dir: Path, limit: int = 30) -> list[dict[str, Any]]:
                 if rl:
                     entry["track_name"] = f"未命名赛道 (~{int(round(rl))}m)"
             entry["track_id"] = tid if tid else None
-            # 🔴 识别只对「已跑完」的场次做（与残片自动归档同一把尺）：
-            #   * anomalous（无完成圈 / 唯一圈 <20s）= 菜单 / 停车场 / 刚点火残片；
-            #   * live（文件近 20s 内还在写）= 正在录制，此刻文件是**半截**的。
-            #   拿这两种文件算指纹，会把「刚跑出的半圈」当成整条赛道 ——
-            #   2026-10-16 实测：一条 SUGO 第一圈只跑到 689m 时被识别，就此成了
-            #   一条 689m 的假赛道且再不重算。等它跑完，下次加载自然会补识别。
-            if not tid:
-                if not anomalous and not entry["live"]:
+            if closed and scan.status == "valid":
+                if not tid:
                     missing_track.append(f)
-            elif not entry["live"] and th.get("sig") != _file_sig(stat):
-                # 已映射，但快照对不上（当时是半截/活场，或老映射没存快照）
-                # → 送进后台重算（自愈：并回真赛道、留下空壳再归档）。
-                stale_track.append(f)
+                elif th.get("sig") != _file_sig(stat):
+                    stale_track.append(f)
             # 展示名：手动改名优先，否则按默认模板组合
             entry["display_name"] = (entry["custom_name"]
                                      or _session_display_name(entry, tpl))
@@ -2005,15 +2089,20 @@ def analyze_session(path: Path) -> dict[str, Any]:
     try:
         header, frames = _load_frames(path)
         if not frames:
+            scan = _session_scan(path)
+            if not scan.complete:
+                return {"error": "场次损坏或未写完整", "read_error": scan.status}
             return {"error": "文件为空"}
+        current = _current_lap(path, frames)
         return frames.memo_compute(
-            "analyze_session", lambda: _analyze_frames(path, header, frames))
+            ("analyze_session", current),
+            lambda: _analyze_frames(path, header, frames, current))
     except (OSError, json.JSONDecodeError, ValueError) as e:
         return {"error": f"解析失败: {e}"}
 
 
 def _analyze_frames(path: Path, header: dict,
-                    frames: "FrameStore") -> dict[str, Any]:
+                    frames: "FrameStore", current: int | None) -> dict[str, Any]:
     """analyze_session 的实际计算（单趟聚合）。"""
     import gt7analysis
 
@@ -2056,37 +2145,14 @@ def _analyze_frames(path: Path, header: dict,
     # 🔴 走 _valid_laps 而不是直接调 clean_laps：分组只取决于文件内容，
     #    而一次详情页渲染里 compare_session / race_line_session 要的是
     #    同一份分组。各自算一遍 = 把 21 万帧重扫两到三遍。
-    _, laps, _ = _valid_laps(path)
-
-    # 圈完整性：距离口径（与 clean_laps / analyze_compare 同一判据）。
-    # clean_laps 只删首/末残圈，中间圈可能是一次中途退出（只有 55% 圈长），
-    # 时长却照样 >20s —— 只判时长会把它当最快圈。
-    dists, med_d = gt7analysis.lap_distances(laps)
-    # 官方圈速：帧跨度会把暂停/进站算进去，优先用 last_lap_ms。
-    # 用原始分组（含末圈）算，最后一圈的官方值在完赛离场圈首帧里。
-    official = _official_laps(frames)
+    _, laps, _ = _store_laps(frames)
 
     lap_times = []
-    for lap_no, fs in sorted(laps.items()):
-        if len(fs) < 2:
-            continue
-        # 帧跨度（墙上时间）——没有官方值时兜底
-        span = (fs[-1].get("t") or 0.0) - (fs[0].get("t") or 0.0)
-        off = official.get(lap_no)
-        duration = off if off is not None else span
-        dist = dists.get(lap_no, 0.0)
-        # ⚠️ 一圈至少要 20 秒（GT7 最短赛道也1分多）。
-        #    数据不足 20 秒说明这是「采集刚开始」或「刚进圈」，
-        #    此时报出来的圈速是假的，宁可不给。
-        row = {
-            "lap": lap_no, "time": round(duration, 3),
-            # 帧跨度保留下来：UI/排障能看出「官方 127s、墙上 182s」的差
-            "span_s": round(span, 3),
-            "time_source": "official" if off is not None else "span",
-            "dist_m": round(dist, 1),
-        }
-        if duration < 20.0 or not gt7analysis.lap_is_complete(dist, med_d):
-            row["incomplete"] = True
+    for result in _lap_results(frames, laps, current).values():
+        row = {"lap": result.lap, "time": result.time, "span_s": result.span,
+               "time_source": result.source, "dist_m": round(result.distance, 1)}
+        if not result.complete:
+            row.update(incomplete=True, reason=result.reason)
         lap_times.append(row)
 
     valid_laps = [l for l in lap_times if not l.get("incomplete")]
@@ -2100,7 +2166,7 @@ def _analyze_frames(path: Path, header: dict,
         "avg_speed": round(sum_speed / len(frames), 1),
         "max_rpm": round(max_rpm, 0),
         "laps": lap_times,
-        "best_lap": min(valid_laps, key=lambda x: x["time"]) if valid_laps else None,
+        "best_lap": min(valid_laps, key=lambda x: (x["time"], x["lap"])) if valid_laps else None,
         "has_coords": has_coords,
         "car_code": car_code,
         "car_name": car_name,
@@ -2154,18 +2220,41 @@ def _pick(row: list, sel: list[int] | None) -> list:
     return row if sel is None else [row[i] for i in sel]
 
 
+def _capacity(frame, hint=None):
+    cap = frame.get("gas_capacity")
+    if cap is None:
+        hint = frame.get("powertrain") or hint
+        if hint is None and isinstance(frame, Frame):
+            hint = frame._s.header.get("powertrain")
+    return gt7_laps.capacity_of(cap, hint)
+
+
 def _fuel_pct(f: dict) -> float | None:
-    """油量百分比。⚠️ 纯电车 gas_capacity=0，此时没有百分比口径，返回 None。"""
-    cap = f.get("gas_capacity") or 0.0
-    if not cap:
-        return None
-    return round((f.get("gas_level") or 0.0) / cap * 100.0, 1)
+    """历史百分比列。保留缺读数与真实 0 的区别，电车留空。"""
+    cap = _capacity(f)
+    return gt7_laps.remaining(f.get("gas_level"), cap) if cap else None
 
 
-# GT7 的 u16 字段用 0xFFFF(65535) 表示「不适用」：菜单态会把
-# lap / num_cars / quali_pos 一起写成 65535。这类值漏到表格、CSV 或公开 API 里
-# 就是垃圾数据（实测一场 217k 帧的场次里有 452 帧处于这种状态，全在开跑前）。
-# 前端有同款的 okPos() 过滤，后端这几处也必须自己挡一道。
+def _live_energy(frame, state):
+    """兼容老录制器按原始量记录的每圈消耗。已有单位的状态不能重复换算。"""
+    hint = frame.get("powertrain") or state.get("powertrain")
+    cap = _capacity(frame, hint)
+    unit = gt7_laps.fuel_unit(cap)
+    rows = state.get("lap_fuel") or []
+    stored_unit = state.get("fuel_unit")
+    if unit is None or stored_unit not in (None, unit):
+        rows = []  # 缺少可验证的同单位读数时不推算剩余圈数
+    elif stored_unit is None:
+        # 旧版可能把加油后的净增量记成负油耗。旧状态缺少加油明细，不能反推消耗。
+        rows = [[n, gt7_laps.fuel_value(value, cap, 2)] for n, value in rows]
+    if cap:
+        # 新旧状态均不可用异常负值推算油量策略。电车允许净回充。
+        rows = [[n, None if value is not None and value < 0 else value] for n, value in rows]
+    return {"powertrain": gt7_laps.powertrain_of(cap, hint), "fuel_unit": unit,
+            "fuel_pct": gt7_laps.remaining(frame.get("gas_level"), cap),
+            "lap_fuel": rows}
+
+
 _U16_SENTINEL = 65000
 
 
@@ -2212,10 +2301,8 @@ def _series_cols(store: "FrameStore"):
     是同一条路。逐帧走 Frame.get 每行多两层函数调用，整场下来在慢一点的
     机器上是几百毫秒。
 
-    🔴 为什么绕开 Frame 直读列是安全的：_frame_row 里每个通道的兜底都是
-       0.0（`f.get(k) or 0.0`），而列式存储在「键缺席 / 值为 null」时填的
-       正是 0.0（见 _parse_frames 的 `num[k].append(0.0)`），两条路可观测
-       结果一致。等价性由 tests/test_series_row.py 逐行锁死。
+    数值列缺失时默认填 0。油量和容量必须区分 0 与缺失，故同时取空值索引，
+    缺容量时仍查动力类型。等价性由 tests/test_series_row.py 逐行验证。
 
     返回 None 表示有通道列取不到。按现在的字段清单这不该发生（_parse_frames
     对 _FRAME_COL_KIND 里每个字段都无条件建列，缺值时填 0.0），所以它是一道
@@ -2232,7 +2319,7 @@ def _series_cols(store: "FrameStore"):
             # g[0]=纵向、g[1]=横向（与 _frame_row 的取法一致）
             axes[0] if len(axes) > 0 else None,
             axes[1] if len(axes) > 1 else None,
-            num["lap"],
+            num["lap"], store, store._null.get("gas_level"), store._null.get("gas_capacity"),
         )
     except KeyError:
         return None
@@ -2241,9 +2328,14 @@ def _series_cols(store: "FrameStore"):
 def _frame_row_at(cols, i: int, t0: float) -> list:
     """_frame_row 的按列直读版（列序与它逐字对应）。"""
     (t_c, sp_c, rpm_c, th_c, bk_c, gr_c, gl_c, gc_c,
-     g_lon_c, g_lat_c, lap_c) = cols
-    cap = gc_c[i]
-    fuel = round(gl_c[i] / cap * 100.0, 1) if cap else None
+     g_lon_c, g_lat_c, lap_c, store, no_level, no_capacity) = cols
+    if no_level is _ALL or (no_level and i in no_level):
+        fuel = None
+    elif no_capacity is _ALL or (no_capacity and i in no_capacity):
+        fuel = _fuel_pct(store[i])
+    else:
+        cap = gt7_laps.capacity_of(gc_c[i])
+        fuel = gt7_laps.remaining(gl_c[i], cap) if cap else None
     return [
         round(t_c[i] - t0, 3),
         round(sp_c[i], 1),
@@ -2295,13 +2387,24 @@ def _official_laps(store: "FrameStore") -> dict[int, float]:
     """
     import gt7analysis
 
-    def _compute() -> dict[int, float]:
-        raw = {n: fs for n, fs in
-               gt7analysis.split_laps(store.lap_frames()).items()
-               if n < 65000}
-        return gt7analysis.official_lap_times(raw)
+    return store.memo_compute(
+        "official_laps", lambda: gt7analysis.frame_lap_times(store.lap_frames()))
 
-    return store.memo_compute("official_laps", _compute)
+
+def _current_lap(path: Path, store: "FrameStore") -> int | None:
+    """只在当前活场中，从原始帧末尾跳过菜单态。圈号可能回退。"""
+    if not _is_recording(path):
+        return None
+    return store.memo_compute(
+        "last_valid_lap", lambda: next((int(f["lap"]) for f in reversed(store.lap_frames())
+                                       if gt7_laps.valid_lap(f.get("lap"))), None))
+
+
+def _lap_results(store: "FrameStore", grouped: dict, current: int | None) -> dict:
+    import gt7analysis
+    return store.memo_compute(
+        ("lap_results", current),
+        lambda: gt7analysis.lap_summaries(grouped, _official_laps(store), current))
 
 
 def _valid_laps(path: Path) -> tuple[list[dict], dict, float]:
@@ -2320,6 +2423,11 @@ def _valid_laps(path: Path) -> tuple[list[dict], dict, float]:
     得到的分组逐圈完全相同，但省掉一次全量遍历，还让两者共用那批 Frame 对象。
     """
     _, store = _load_frames(path)
+    return _store_laps(store)
+
+
+def _store_laps(store: "FrameStore") -> tuple[list[dict], dict, float]:
+    """从同一文件版本取清洗分组、圈次和起点。"""
     if not store:
         return [], {}, 0.0
     def _compute():
@@ -2328,11 +2436,8 @@ def _valid_laps(path: Path) -> tuple[list[dict], dict, float]:
         raw = {n: fs for n, fs in
                gt7analysis.split_laps(store.lap_frames()).items()
                if n < 65000}
+        official = _official_laps(store)
         grouped = gt7analysis.clean_laps(store.lap_frames(), laps=raw)
-        # 官方圈速（优先）与帧跨度（兜底）：圈速选择器与详情页同一口径。
-        # 用 raw 算官方值，末圈的官方值在「完赛离场圈」首帧里。
-        official = store.memo_compute(
-            "official_laps", lambda: gt7analysis.official_lap_times(raw))
         laps = []
         for no, fs in sorted(grouped.items()):
             if len(fs) < 2:
@@ -2365,27 +2470,79 @@ def _valid_laps(path: Path) -> tuple[list[dict], dict, float]:
 # 而参考线每条约 5KB。混在一起会让每次改名都序列化几百 KB。
 _REF_LINES_NAME = "ref_lines.json"
 _REF_LINES_LOCK = threading.RLock()
-_REF_LINES_MEM: dict[Path, dict[str, Any]] = {}
+_REF_LINES_MEM: dict[Path, tuple[tuple, dict[str, Any]]] = {}
+
+
+def _ref_signature(path: Path) -> tuple:
+    st = path.lstat()
+    return (*storage.snapshot(st), st.st_ctime_ns)
 
 
 def load_ref_lines(hist: Path) -> dict[str, Any]:
-    """读参考走线库（按赛道 id 索引）。懒加载 + 进程内缓存。"""
-    key = hist
+    """另一个进程可能刚重建走线。按文件版本复用，读坏时保留上次可信副本。"""
+    path = hist / _REF_LINES_NAME
     with _REF_LINES_LOCK:
-        got = _REF_LINES_MEM.get(key)
-        if got is not None:
-            return got
-        raw = _read_json(key / _REF_LINES_NAME, {})
-        rows = raw.get("tracks") if isinstance(raw, dict) else None
-        _REF_LINES_MEM[key] = rows if isinstance(rows, dict) else {}
-        return _REF_LINES_MEM[key]
+        cached = _REF_LINES_MEM.get(hist)
+        try:
+            sig = _ref_signature(path)
+            if cached and cached[0] == sig:
+                return cached[1]
+            raw = storage._json_object(path)
+            rows = raw.get("tracks")
+            if raw.get("schema", 1) == 1 and isinstance(rows, dict):
+                if _ref_signature(path) == sig:
+                    _REF_LINES_MEM[hist] = (sig, rows)
+                return rows
+        except FileNotFoundError:
+            _REF_LINES_MEM.pop(hist, None)
+            return {}
+        except storage.READ_ERRORS:
+            pass
+        return cached[1] if cached else {}
 
 
-def save_ref_lines(hist: Path, data: dict[str, Any]) -> None:
-    with _REF_LINES_LOCK:
-        _REF_LINES_MEM[hist] = data
-        _atomic_write_json(hist / _REF_LINES_NAME,
-                           {"schema": 1, "tracks": data})
+def _reference_version(path: Path) -> tuple:
+    """已登记文件须精确匹配关闭代次。未登记旧版保持只读分析兼容性。"""
+    root = path.parent
+    version = _file_version(path)
+    state = storage._state(root, path.name)
+    if state is None:
+        storage._unique(root, path)
+        if _active_file(root) == path.name:
+            raise storage.StorageError("recording", "场次仍在录制")
+    elif (state.phase != "CLOSED" or state.pending is not None
+          or storage.inspect_session(root, path) != state):
+        raise storage.StorageError("unverified", "场次未确认关闭或文件版本不符")
+    return version, state is not None
+
+
+def _save_ref_line(hist: Path, track_id: int, payload: dict, *,
+                   sources: dict[str, tuple] | None = None) -> None:
+    """耗时的轨迹计算在锁外。提交时复核来源代次、赛道归属并沿用最新名称。"""
+    with storage.directory_lock(hist), _REF_LINES_LOCK:
+        if sources is not None:
+            lib = load_tracks(hist)
+            track = next((t for t in lib["tracks"] if t["id"] == track_id), None)
+            if track is None:
+                raise storage.StorageError("changed", "赛道已删除，已取消本次生成")
+            for name, expected in sources.items():
+                source = _safe_session(hist, name)
+                mapping = storage.annotation(lib["sessions"], name)
+                try:
+                    current = _reference_version(source) if source else None
+                except OSError:
+                    current = None
+                if current != expected or not mapping or mapping["track_id"] != track_id:
+                    raise storage.StorageError("changed", "参考圈来源已变化，请重新生成")
+            payload["track_name"] = track.get("name") or ""
+        path = hist / _REF_LINES_NAME
+        data = storage._json_object(path)
+        rows = data.setdefault("tracks", {})
+        if data.setdefault("schema", 1) != 1 or not isinstance(rows, dict):
+            raise storage.StorageError("bad_metadata", "参考走线库格式错误，未更改")
+        rows[str(track_id)] = payload
+        _atomic_write_json(path, data)
+        _REF_LINES_MEM[hist] = (_ref_signature(path), rows)
 
 
 def _unique_track_sessions(lib: dict[str, Any],
@@ -2432,12 +2589,6 @@ def _ref_line_summary(refs: dict[str, Any], track_id: int) -> dict | None:
             "source_note": r.get("source_note")}
 
 
-def _track_sessions(hist: Path, track_id: int) -> list[str]:
-    """该赛道挂靠的场次文件名（**去重**，新的在前）。"""
-    # 文件名以时间戳开头，倒序 = 最新在前。新的数据更可信（车/胎/驾驶风格更接近）。
-    return _unique_track_sessions(load_tracks(hist), track_id)
-
-
 def build_reference_line(hist: Path, track_id: int,
                          max_sessions: int = 8) -> dict[str, Any]:
     """读该赛道的历史场次，取每场最快圈 → 合成参考走线并落盘。
@@ -2458,11 +2609,12 @@ def build_reference_line(hist: Path, track_id: int,
     if track is None:
         return {"error": f"赛道 {track_id} 不存在"}
 
-    names = _track_sessions(hist, track_id)[:max_sessions]
+    names = _unique_track_sessions(lib, track_id)[:max_sessions]
     if not names:
         return {"error": "这条赛道还没有挂靠的场次 —— 先跑一场，让系统识别出赛道"}
 
     lines: list[list] = []
+    sources: dict[str, tuple] = {}
     used: list[dict] = []
     skipped: list[dict] = []
     t_start = time.time()
@@ -2472,27 +2624,38 @@ def build_reference_line(hist: Path, track_id: int,
             skipped.append({"session": name, "why": "文件不存在"})
             continue
         try:
-            laps, grouped, _t0 = _valid_laps(path)
+            version = _reference_version(path)
+            if not _session_scan(path).complete:
+                skipped.append({"session": name, "why": "无法完整读取录制"})
+                continue
+            header, store = _load_frames(path)
+            if not version[1] and "writer_protocol" in header:
+                skipped.append({"session": name, "why": "录制尚未确认关闭"})
+                continue
+            laps, grouped, _t0 = _store_laps(store)
         except Exception as e:            # 损坏文件不该让整个生成失败
             skipped.append({"session": name, "why": f"解析失败：{e}"})
             continue
         if not laps:
             skipped.append({"session": name, "why": "没有有效圈"})
             continue
-        # 最快圈：优先官方圈速（与列表/详情同一口径）
-        best = min(laps, key=lambda x: float(x.get("dur") or 1e9))
-        frames = grouped.get(int(best.get("lap") or 0)) or []
-        if not frames:
-            skipped.append({"session": name, "why": "最快圈没有帧"})
+        results = _lap_results(store, grouped, None)
+        choices = sorted((r for r in results.values() if r.complete),
+                         key=lambda r: (r.time, r.lap))
+        if not choices:
+            skipped.append({"session": name, "why": "没有已完成且距离合格的圈"})
             continue
-        ln = gt7analysis.lap_line(frames)
-        if "error" in ln:
+        for best in choices:
+            ln = gt7analysis.lap_line(grouped[best.lap])
+            if "error" not in ln:
+                break
+        else:
             skipped.append({"session": name, "why": ln["error"]})
             continue
         lines.append(ln["pts"])
-        used.append({"session": name, "lap": int(best.get("lap") or 0),
-                     "lap_s": round(float(best.get("dur") or 0), 3),
-                     "time_source": best.get("time_source"),
+        sources[name] = version
+        used.append({"session": name, "lap": best.lap, "lap_s": best.time,
+                     "time_source": best.source,
                      "len_m": ln["len_m"], "n_gaps": ln.get("n_gaps", 0)})
 
     if not lines:
@@ -2522,12 +2685,7 @@ def build_reference_line(hist: Path, track_id: int,
         # 采样来源的说明，给 UI 直接显示，避免有人把它当官方中心线
         "source_note": "本车历史最快圈的中位数走线（非 GT7 官方中心线）",
     }
-    try:
-        data = dict(load_ref_lines(hist))
-        data[str(track_id)] = payload
-        save_ref_lines(hist, data)
-    except OSError:
-        pass          # 写不进也照常返回（本次可用，下次重算）
+    _save_ref_line(hist, track_id, payload, sources=sources)
 
     return payload
 
@@ -2607,53 +2765,29 @@ def session_profile(path: Path, lap_no: int | None = None,
        对齐，实际赛道上能差十几米 —— 实时刹车点预告会直接指错位置。
        两种口径都返回（length_m / length_by_speed_m），差值当诊断指标。
 
-    🔴 **正在跑的那一圈不能当参考圈。** 一场正在录制的比赛里，圈号最大的那一圈
-       还在跑：它时长更短（所以 clean_laps 的速度积分口径下反而"最快"）、
-       坐标折线只覆盖半条赛道。拿它做参考，实时最近点定位会大面积失配 ——
-       实测横向误差飙到 300 m（≈车在 5 秒里跑过的距离），
-       而错误表现是"偶尔算错"而不是"报错"，极难查。
-       所以录制进行中时，把最大圈号排除在外。
-
-    `lap` 缺省 = 最快圈（与 /raceline 同一约定），但只在**已跑完**的圈里挑。
+    活场按原始顺序逆查最后一个有效圈号，排除菜单哨兵。默认选最快的完整圈。
+    仅有当前圈时允许临时定位，用 meta.in_progress 提示轨迹仍会变化。
     """
     try:
-        laps, grouped, _t0 = _valid_laps(path)
+        _, store = _load_frames(path)
+        laps, grouped, _t0 = _store_laps(store)
     except Exception as e:
         return {"error": str(e)}
     if not grouped:
         return {"error": "没有可用的圈数据"}
 
-    _, store = _load_frames(path)
-    if not store:
-        return {"error": "帧加载失败"}
-
-    # 录制进行中 → 排除「正在跑的那一圈」。
-    # 🔴 判据必须取**原始帧里的最大圈号**，不能用 clean_laps 过滤后的最大圈号：
-    #    半圈常常已经被 clean_laps 当假圈剔掉了，那时 filtered 的最大圈号是一个
-    #    **跑完了的**合法圈 —— 拿它去排除等于白白丢掉一份好参考
-    #    （实测：一圈完整的第 2 圈被误排除，参考圈退回到第 1 圈）。
-    recording = _recording_active(path.parent)
-    # 🔴 「正在跑的那一圈」的圈号要先算出来，而且要让**调用方也看得见**（见下面
-    #    meta.in_progress）。原因：本场只有一圈时，上面的兜底 `trimmed or usable`
-    #    会退回把**半圈**当参考发出去 —— 那一刻 available_laps / recording 与
-    #    "已经跑完一圈"时**长得一模一样**，消费方（赛道工程师）光看
-    #    "有没有拿到 profile"根本分不出来，只能拿半圈的折线去做最近点定位。
-    #    所以这里明说一句，把判断权交回去。
-    raw_max = store.memo_compute(
-        "raw_max_lap",
-        lambda: max((f.get("lap") or 0) for f in store.lap_frames()))
-    in_progress_lap = raw_max if recording else None
-    usable = sorted(grouped.keys())
-    if recording:
-        trimmed = [n for n in usable if n != raw_max]
-        # 不能把唯一的一圈也排掉，否则永远没有参考圈可用
-        usable = trimmed or usable
+    in_progress_lap = _current_lap(path, store)
+    recording = in_progress_lap is not None
+    usable = sorted(n for n in grouped if n != in_progress_lap)
+    # 还没有完成圈时保留定位能力，meta 明确标记这条临时轨迹。
+    if not usable and in_progress_lap in grouped:
+        usable = [in_progress_lap]
 
     if lap_no is not None and int(lap_no) not in usable:
         want = int(lap_no)
         # 两种拒绝理由要分清：正在跑 vs 根本没有这一圈。
         # 混成一句话会让消费方无从下手（"重试"还是"别重试"）。
-        in_progress = in_progress_lap is not None and want >= in_progress_lap
+        in_progress = in_progress_lap is not None and want == in_progress_lap
         why = "lap_in_progress" if in_progress else "no_data"
         return {"error": f"第 {lap_no} 圈不可作为参考（{why}）",
                 "why": why, "recording": recording,
@@ -2665,8 +2799,10 @@ def session_profile(path: Path, lap_no: int | None = None,
             return {"error": "还没有跑完一整圈，暂无参考圈", "why": "no_lap",
                     "recording": recording, "available_laps": [],
                     "in_progress_lap": in_progress_lap}
-        best = (analyze_session(path).get("best_lap") or {}).get("lap")
-        lap_no = best if best in usable else usable[-1]
+        results = _lap_results(store, grouped, in_progress_lap)
+        best = min((r for r in results.values() if r.complete),
+                   key=lambda r: (r.time, r.lap), default=None)
+        lap_no = best.lap if best else usable[-1]
 
     key = ("profile", int(lap_no), round(float(step_m), 2),
            round(float(prominence_kph), 2),
@@ -2691,7 +2827,7 @@ def session_profile(path: Path, lap_no: int | None = None,
                      "available_laps": usable,
                      "recording": recording,
                      # 🔴 返回给你的这一圈**还在跑**吗？只有"本场唯一一圈"
-                     #    （`trimmed or usable` 的兜底分支）才可能为真。
+                     #    的定位回退才可能为真。
                      #    消费方必须据此拒绝它：半圈的折线只覆盖半条赛道，
                      #    圈长还随车前进一直变（实测 5491 m → 7493 m）。
                      "in_progress": bool(in_progress_lap is not None
@@ -2761,17 +2897,20 @@ def session_sectors(path: Path, n_sectors: int = 4) -> dict[str, Any]:
     """
     n_sectors = max(2, min(int(n_sectors or 4), 10))
     try:
-        _, grouped, _ = _valid_laps(path)
+        _, store = _load_frames(path)
+        _, grouped, _ = _store_laps(store)
     except Exception as e:
         return {"error": str(e), "laps": [], "reliable": False}
-    _, store = _load_frames(path)
     if not store:
         return {"error": "no frames", "laps": [], "reliable": False}
+    current = _current_lap(path, store)
+
     def _compute():
         import gt7analysis
         return gt7analysis.sector_times(
-            grouped, n_sectors=n_sectors, official=_official_laps(store))
-    return store.memo_compute(("sectors", n_sectors), _compute)
+            grouped, n_sectors=n_sectors, official=_official_laps(store),
+            summaries=_lap_results(store, grouped, current))
+    return store.memo_compute(("sectors", n_sectors, current), _compute)
 
 
 def session_slip(path: Path, max_per_lap: int = 120) -> dict[str, Any]:
@@ -2812,45 +2951,42 @@ def session_deviation(path: Path, ref_lap: int | None = None,
        一次性跑完），命中缓存 0ms。同一份 (ref, cmp, step) 在同一场次里
        反复切换时才不会被反复算。
     """
-    step = max(1.0, min(float(step or 5.0), 50.0))
     try:
-        laps_list, grouped, _ = _valid_laps(path)
-    except Exception as e:
-        return {"error": str(e), "reliable": False, "line": [], "grid_m": [],
-                "segments": [], "ref_line": []}
-    if not grouped:
-        return {"error": "no frames", "reliable": False, "line": [],
-                "grid_m": [], "segments": [], "ref_line": []}
-    valid_nos = sorted(grouped.keys())
-    if not valid_nos:
-        return {"error": "no valid lap", "reliable": False, "line": [],
-                "grid_m": [], "segments": [], "ref_line": []}
+        step = max(1.0, min(float(step or 5.0), 50.0))
+        _, store = _load_frames(path)
+        _, grouped, _ = _store_laps(store)
+        current = _current_lap(path, store) if store else None
+        results = _lap_results(store, grouped, current) if store else {}
+    except (OSError, ValueError, TypeError, OverflowError) as exc:
+        return _no_deviation("invalid_data", str(exc))
+    return _store_deviation(store, grouped, results, ref_lap, cmp_lap, step)
 
-    # 参考圈缺省 = 最快圈；与「圈间对比 / 行车轨迹」卡片共用同一选择逻辑。
-    if ref_lap is None or ref_lap not in grouped or len(grouped[ref_lap]) < 10:
-        best = (analyze_session(path) or {}).get("best_lap") or {}
-        ref_lap = best.get("lap") if best.get("lap") in grouped else valid_nos[0]
-    # 对比圈缺省 = 最后一圈（圈号最大的有效圈），与「圈间对比」卡片
-    # 共用同一口径。
+
+def _no_deviation(reason: str, error: str) -> dict:
+    return {"error": error, "reason": reason, "reliable": False,
+            "line": [], "grid_m": [], "segments": [], "ref_line": []}
+
+
+def _store_deviation(store: "FrameStore", grouped: dict, results: dict,
+                     ref_lap: int | None, cmp_lap: int | None, step: float = 5.0) -> dict:
+    """与圈间对比和驾驶事件共享同一份快照。显式指定的不可比圈不换号。"""
+    for lap in (ref_lap, cmp_lap):
+        if lap is not None:
+            row = results.get(lap)
+            if row is None:
+                return _no_deviation("no_such_lap", f"缺少第 {lap} 圈的可用数据")
+            if not row.complete:
+                return _no_deviation(row.reason, f"第 {lap} 圈未完成，无法比较走线")
+    valid = sorted(n for n, row in results.items() if row.complete)
+    if not valid:
+        return _no_deviation("no_complete_lap", "没有可比较的完整圈")
+    if ref_lap is None:
+        ref_lap = min(valid, key=lambda n: (results[n].time, n))
     if cmp_lap is None:
-        cands = sorted(grouped.keys(), reverse=True)
-        cmp_lap = next((n for n in cands if n != ref_lap), None)
-        if cmp_lap is None:
-            cmp_lap = valid_nos[-1]
-    # 显式指定：ref 与 cmp 撞成同一圈、或圈不在 grouped 里 —— 直接报错，
-    # 而不是悄悄换号。悄悄换号会让「我点了 6 号没反应」的排查很难。
-    if cmp_lap not in grouped:
-        return {"error": f"对比圈 {cmp_lap} 不在场次里",
-                "reliable": False, "line": [], "grid_m": [],
-                "segments": [], "ref_line": []}
-    if ref_lap == cmp_lap:
-        return {"error": "ref 与 cmp 撞成同一圈", "reliable": False,
-                "line": [], "grid_m": [], "segments": [], "ref_line": []}
+        cmp_lap = next((n for n in reversed(valid) if n != ref_lap), None)
+    if cmp_lap is None or ref_lap == cmp_lap:
+        return _no_deviation("insufficient_laps", "需要两个不同的完整圈")
 
-    _, store = _load_frames(path)
-    if not store:
-        return {"error": "no frames", "reliable": False, "line": [],
-                "grid_m": [], "segments": [], "ref_line": []}
     def _compute():
         import gt7analysis
         return gt7analysis.track_deviation(
@@ -2864,129 +3000,123 @@ def session_deviation(path: Path, ref_lap: int | None = None,
     hit = dict(hit)
     hit["ref_lap"] = int(ref_lap)
     hit["cmp_lap"] = int(cmp_lap)
-    hit["laps_list"] = [int(x["lap"]) for x in laps_list]
+    hit["laps_list"] = valid
     return hit
 
 
-def session_track(path: Path) -> dict[str, Any]:
-    """赛道自动识别：本场的形状指纹 ↔ 赛道库（data/tracks.json）匹配。
-
-    - 已在库映射里 ⇒ 直接返回缓存结果（不解析 jsonl，列表页也可安全调用
-      带映射的查询路径）。
-    - 首次见到 ⇒ 算指纹（记忆化到 store._memo）→ 与库内每条比 RMS 距离 →
-      命中(_TRACK_MATCH_TOL 内)则挂靠该赛道；否则**新建一条未命名赛道**。
-      结果写回 tracks.json，之后的加载走快路径。
-
-    🔴 指纹本身只取决于文件内容，纯记忆化；但「匹配 + 落库」有副作用，
-       所以副作用只在未映射时发生一次，幂等。
-    """
-    hist = path.parent
-    lib = load_tracks(hist)
-    name = path.name
-
-    # —— 快路径：已识别过 ——
-    hit = lib["sessions"].get(name)
-    if hit:
-        # 🔴 映射存的是「识别那一刻的文件快照」(mtime+size)。对不上 = 文件后来
-        #    长大了 = 当时是活场/半截 → 那份指纹作废，走慢路径重算（自愈）。
-        #    老映射没存 sig（None != 当前快照）也一并重算一次，之后就有 sig 了。
-        cur_sig = _session_file_sig(path)
-        if cur_sig is not None and hit.get("sig") != cur_sig:
-            lib["sessions"].pop(name, None)
-            try:
-                save_tracks(hist, lib)
-            except OSError:
-                pass
-            hit = None
-    if hit:
-        tr = next((t for t in lib["tracks"] if t["id"] == hit.get("track_id")),
-                  None)
-        if tr:
-            # 🔴 自带补名：老库里那些「未命名赛道 #N」是在内置赛道表之前建的，
-            #    现在按它们记下的圈长回捞一次名字（只补空的，不动用户改过的）。
-            if not tr.get("name") and tr.get("ref_len_m"):
-                guessed = _guess_track_name(tr["ref_len_m"])
-                if guessed:
-                    tr["name"] = guessed["name"]
-                    tr["course_id"] = guessed["id"]
-                    # 🔴 打标记：这是**按圈长猜的**，不是用户确认过的。
-                    #    实测反例：Spa 实测 6931m，3% 容差内最近的是
-                    #    Fishermans Ranch(6893m) 而不是 Spa(7004m) —— 圈长相近的
-                    #    不同赛道**会认错**。标记出来，UI 才好提示"自动识别，待确认"。
-                    tr["auto_named"] = True
-                    save_tracks(hist, lib)
-            return {"track_id": tr["id"], "name": tr["name"],
-                    "matched": bool(tr["name"]), "distance": hit.get("dist"),
-                    "ref_len_m": tr.get("ref_len_m")}
-
-    # —— 慢路径：算指纹并匹配 ——
-    try:
-        _, grouped, _ = _valid_laps(path)
-    except Exception as e:
-        return {"error": str(e)}
-    _, store = _load_frames(path)
-    if not store:
-        return {"error": "no frames"}
-    def _compute():
-        import gt7analysis
-        return gt7analysis.track_fingerprint(grouped)
-    fp = store.memo_compute(("fingerprint",), _compute)
-    if "error" in fp:
-        # 没有可用圈：不落库，也不报成页面错误——识别是增值功能
-        return {"error": fp["error"], "identified": False}
-
+def _match_track(lib: dict, name: str, fp: dict) -> tuple[dict, float | None, bool]:
+    """只对锁内重读的库匹配和分配 ID，耗时的场次指纹已在锁外算好。"""
     import gt7analysis
-    best_id, best_d = None, None
-    for tr in lib["tracks"]:
-        d = gt7analysis.fingerprint_distance(fp["desc"], tr["desc"])
-        if best_d is None or d < best_d:
-            best_id, best_d = tr["id"], d
+    best, distance = None, None
+    for track in lib["tracks"]:
+        if not track.get("desc"):
+            continue
+        try:
+            d = gt7analysis.fingerprint_distance(fp["desc"], track["desc"])
+        except (ValueError, TypeError, IndexError, KeyError) as exc:
+            raise storage.StorageError("bad_metadata", "赛道指纹格式错误") from exc
+        if math.isfinite(d) and (distance is None or d < distance):
+            best, distance = track, d
+    if distance is not None:
+        if distance <= _TRACK_MATCH_TOL:
+            _restore_track(best)
+            return best, round(distance, 4), True
+        distance = round(distance, 4)
+    # 老库可能缺少 next_id。不得复用现存赛道或旧映射占用的 ID。
+    tid = max(lib["next_id"], max((t["id"] for t in lib["tracks"]), default=0) + 1,
+              max((s["track_id"] for s in lib["sessions"].values()), default=0) + 1)
+    lib["next_id"] = tid + 1
+    length = fp["ref_len_m"]
+    top = None if lib.get("frozen") else _guess_track_name(length)
+    candidates = [] if lib.get("frozen") else gt7analysis.course_candidates(length)
+    track = {
+        "id": tid, "name": top["name"] if top else "",
+        "course_id": top["id"] if top else None, "auto_named": bool(top),
+        "course_candidates": [c["name"] for c in candidates[:6]],
+        "desc": fp["desc"], "ref_len_m": length, "turns_cw": fp["turns_cw"],
+        "created": datetime.now().strftime("%Y-%m-%d"), "sample_session": name,
+    }
+    lib["tracks"].append(track)
+    return track, distance, False
 
-    top: dict | None = None
-    cands: list[dict] = []
-    if best_d is not None and best_d <= _TRACK_MATCH_TOL:
-        track_id, track_name, matched = best_id, next(
-            t["name"] for t in lib["tracks"] if t["id"] == best_id), True
-    else:
-        # 新建赛道：先用**圈长**去内置赛道表捞候选（见 gt7analysis.courses），
-        # 捞到就直接用官方名当默认名 —— 比「未命名赛道 #N」有用得多；
-        # 捞不到才留空，UI 仍给改名入口。
-        # 🔴 多个候选时不猜（同长度的正/逆布局最常见，靠圈长分不出来）：
-        #    取差距最小的那个当默认名，并把候选列表一并返回给 UI。
-        #    "名字可能是逆向版"可以改，"完全没名字"没法用。
-        track_id = int(lib["next_id"])
-        lib["next_id"] = track_id + 1
-        top = _guess_track_name(fp.get("ref_len_m") or 0.0) if not lib.get("frozen") else None
-        cands = (gt7analysis.course_candidates(fp.get("ref_len_m") or 0.0)
-                 if not lib.get("frozen") else [])
-        track_name = top["name"] if top else ""
-        matched = False
-        lib["tracks"].append({
-            "id": track_id, "name": track_name,
-            "course_id": top["id"] if top else None,
-            # 同上：按圈长猜的名字要打标记，UI 才能提示"自动识别，待确认"
-            "auto_named": bool(top),
-            "course_candidates": [c["name"] for c in cands[:6]],
-            "desc": fp["desc"], "ref_len_m": fp["ref_len_m"],
-            "turns_cw": fp["turns_cw"],
-            "created": datetime.now().strftime("%Y-%m-%d"),
-            "sample_session": name,
-        })
-    lib["sessions"][name] = {"track_id": track_id, "dist": round(best_d, 4)
-                             if best_d is not None else None,
-                             # 记下识别这一刻的文件快照：文件再变就说明当时是残片
-                             "sig": _session_file_sig(path)}
-    # 重算后可能有赛道变空壳（原挂靠的场次并回了真赛道）→ 归档，别占主列表。
-    _gc_empty_tracks(lib)
+
+def _commit_track(path: Path, version: tuple, revision: str, manual_name: str | None,
+                  fp: dict | None = None) -> dict | None:
+    """先试快路径。需要计算指纹时返回 None，第二次提交仍从最新映射开始。"""
+    hist = path.parent
+    with storage.directory_lock(hist):
+        state = storage.verified_state(hist, path, revision)
+        if state.phase != "CLOSED" or _file_version(path) != version:
+            raise storage.StorageError("changed", "场次尚未关闭或已变化")
+        name = state.canonical
+        sig = [int(state.snapshot[2] / 1e9), state.snapshot[3]]
+        lib = load_tracks(hist, for_update=True)
+        rows = lib["sessions"]
+        dirty = name + ".gz" in rows
+        hit = storage.annotation(rows, name)
+        previous = hit.get("track_id") if hit else None
+        track = next((t for t in lib["tracks"] if t["id"] == previous), None)
+        if hit and (hit.get("verified") or hit.get("sig") == sig) and track:
+            matched = bool(track.get("name"))
+            if hit.get("sig") != sig:
+                hit["sig"] = sig
+                dirty = True
+            if (manual_name is None and not track.get("name") and not track.get("verified")
+                    and track.get("ref_len_m") and not lib.get("frozen")):
+                guessed = _guess_track_name(track["ref_len_m"])
+                if guessed:
+                    track.update(name=guessed["name"], course_id=guessed["id"], auto_named=True)
+                    dirty = matched = True
+        else:
+            if hit and hit.get("verified"):
+                raise storage.StorageError("conflict", "已确认映射的赛道不存在，未更改")
+            if fp is None:
+                return None
+            track, distance, matched = _match_track(lib, name, fp)
+            hit = rows.setdefault(name, {})
+            hit.update(track_id=track["id"], dist=distance, sig=sig)
+            if previous is not None and previous != track["id"]:
+                _gc_empty_tracks(lib, previous_id=previous)
+            dirty = True
+        if manual_name is not None:
+            _confirm_track(track, manual_name)
+            hit["verified"] = True
+            dirty = True
+        if dirty:
+            save_tracks(hist, lib)
+        return {"track_id": track["id"], "name": track.get("name") or "",
+                "matched": matched, "distance": hit.get("dist"),
+                "ref_len_m": track.get("ref_len_m"), "course_id": track.get("course_id"),
+                "auto_named": bool(track.get("auto_named")),
+                "candidates": track.get("course_candidates") or []}
+
+
+def session_track(path: Path, *, expected_revision: str | None = None,
+                  manual_name: str | None = None) -> dict[str, Any]:
+    """仅为已关闭的同一代场次落库。后台识别和手工注册使用相同的提交入口。"""
+    import gt7analysis
     try:
-        save_tracks(hist, lib)
-    except OSError:
-        pass    # 写不进就当会话内缓存用，下次再试
-    return {"track_id": track_id, "name": track_name, "matched": matched,
-            "distance": lib["sessions"][name]["dist"],
-            "ref_len_m": fp["ref_len_m"],
-            "course_id": top["id"] if top else None,
-            "candidates": [c["name"] for c in cands[:6]]}
+        state = storage.verified_state(path.parent, path, expected_revision)
+        version = _file_version(path)
+        cached = _commit_track(path, version, state.revision, manual_name)
+        if cached is not None:
+            return cached
+        if expected_revision is not None and _session_scan(path).status != "valid":
+            return {"error": "场次已变化或没有有效圈", "identified": False}
+        _, grouped, _ = _valid_laps(path)
+        _, store = _load_frames(path)
+        if not store:
+            return {"error": "no frames", "identified": False}
+        fp = store.memo_compute(("fingerprint",), lambda: gt7analysis.track_fingerprint(grouped))
+        if "error" in fp:
+            return {"error": fp["error"], "identified": False}
+        return _commit_track(path, version, state.revision, manual_name, fp)
+    except OSError as exc:
+        if manual_name is not None:
+            raise
+        return {"error": str(exc), "identified": False}
+    except (ValueError, TypeError, KeyError) as exc:
+        return {"error": str(exc), "identified": False}
 
 
 def _guess_track_name(ref_len_m: float) -> dict | None:
@@ -3118,8 +3248,8 @@ def _frame_to_sample(det, f, i: int):
         # 检测器内部会过滤，这里原样传。
         quali_pos=int(f.get("quali_pos") or 0),
         num_cars=int(f.get("num_cars") or 0),
-        gas_level=f.get("gas_level") or 0.0,
-        gas_capacity=f.get("gas_capacity") or 0.0,
+        gas_level=f.get("gas_level"),
+        gas_capacity=_capacity(f) or 0.0,
         # 四轮路面材质（格式 C 独有）：压路肩事件唯一的数据源。
         # A/B/~ 包没有该字段 → 空串，检测器据此**不报**压路肩，
         # 而不是把"没数据"当成"没压过"。
@@ -3145,8 +3275,61 @@ def _dist_to_t(pts: list[dict], dist: float) -> float:
     return pts[k - 1]["t"] + (pts[k]["t"] - pts[k - 1]["t"]) * frac
 
 
-def _events_compute(det, path: Path, grouped: dict, store: "FrameStore",
-                    lap_no: int | None) -> dict[str, Any]:
+class _RaceFrame(NamedTuple):
+    """跨圈检测只需这些通道，避免同时保存整场的四轮数据和完整 Sample。"""
+
+    t: float
+    lap_count: int
+    quali_pos: int
+    num_cars: int
+    speed_kph: float
+    throttle: float
+    gas_level: float | None
+    gas_capacity: float
+
+
+def _race_segments(store, grouped):
+    """保留源文件顺序。无效圈、缺圈、重启或超过一秒的失联均需重新确认名次。"""
+    segment = []
+    for f in store.frames():
+        lap, t = f.get("lap"), f.get("t")
+        valid = (gt7_laps.valid_lap(lap) and lap in grouped
+                 and t is not None and math.isfinite(t))
+        if segment:
+            last = segment[-1]
+            if (not valid or lap not in (last.lap_count, last.lap_count + 1)
+                    or not 0 < t - last.t <= 1):
+                yield segment
+                segment = []
+        if valid:
+            segment.append(_RaceFrame(
+                t, int(lap), f.get("quali_pos") or 0, f.get("num_cars") or 0,
+                f.get("speed_kph") or 0.0, f.get("throttle") or 0.0,
+                f.get("gas_level"), _capacity(f) or 0.0))
+    if segment:
+        yield segment
+
+
+def _telemetry_event(e, lap, t0):
+    return {
+        "lap": lap, "t_rel": round(e.t_start - t0, 3),
+        "t_end_rel": round(e.t_end - t0, 3),
+        "type": e.type.value,
+        "confidence": round(e.confidence, 3),
+        "evidence": e.evidence, "hint": e.comment_hint, "src": "telemetry",
+    }
+
+
+def _position_events(detector, store, grouped):
+    for segment in _race_segments(store, grouped):
+        # 排除用的进站窗口本身也可能跨线。对外展示的进站事件仍在逐圈路径生成。
+        windows = [(e.t_start, e.t_end) for e in detector.detect_pit_like(segment)]
+        for e in detector.detect_position_changes(segment, exclude_windows=windows):
+            yield _telemetry_event(e, e.lap, grouped[e.lap][0].get("t") or 0.0)
+
+
+def _events_compute(det, grouped: dict, store: "FrameStore",
+                    overrides: dict, current: int | None) -> dict[str, Any]:
     """session_events 的慢路径（结果由调用方记忆化）。"""
     import gt7analysis
 
@@ -3157,7 +3340,6 @@ def _events_compute(det, path: Path, grouped: dict, store: "FrameStore",
     if calib.get("available"):
         radii = (calib["front_m"], calib["rear_m"])
     # B3：用户调过的阈值覆盖默认值（settings.json 的 event_thresholds）
-    overrides = _threshold_overrides(path.parent)
     try:
         th = det.Thresholds(**overrides) if overrides else None
     except TypeError:
@@ -3167,37 +3349,31 @@ def _events_compute(det, path: Path, grouped: dict, store: "FrameStore",
     detector = det.EventDetector(th=th, radii=radii)
 
     # 参考圈 = 最快圈（与「圈间对比 / 走线偏差」卡片同一口径，只算一次）
-    best_lap = None
-    stats = analyze_session(path)
-    best = (stats.get("best_lap") or {}) if stats else {}
-    if best.get("lap") in grouped:
-        best_lap = int(best["lap"])
+    results = _lap_results(store, grouped, current)
+    best_lap = min((n for n, row in results.items() if row.complete),
+                   key=lambda n: (results[n].time, n), default=None)
 
     # —— LAP_RECORD：官方圈速创下个人最好成绩（B4a）——
     # 🔴 只用 time_source == "official" 的圈。帧跨度会把暂停/进站期间
     #    的墙上时间算进去（实测第 11 圈 182s vs 官方 127s），用它判纪录
     #    会造出根本不存在的"进步"。
     # 第一圈不报：没有可比对象，"最快圈"在只跑过一圈时没有意义。
-    # laps_list 由调用方算过一次（_valid_laps 按场次记忆化，这里取缓存不花钱）
-    laps_list, _, _ = _valid_laps(path)
     record_laps: dict[int, dict[str, Any]] = {}
-    _best: dict[str, Any] | None = None
-    for lp in sorted(laps_list, key=lambda x: x["lap"]):
-        if lp.get("time_source") != "official":
+    best_official = None
+    for n in sorted(results):
+        lap = results[n]
+        if lap.source != "official" or not lap.complete:
             continue
-        if _best is None:
-            _best = lp
-            continue
-        if lp["dur"] < _best["dur"]:
-            record_laps[int(lp["lap"])] = {
-                "now": float(lp["dur"]), "prev": float(_best["dur"]),
-                "prev_lap": int(_best["lap"]),
+        if best_official is None:
+            best_official = lap
+        elif lap.time < best_official.time:
+            record_laps[n] = {
+                "now": lap.time, "prev": best_official.time, "prev_lap": best_official.lap,
             }
-            _best = lp
+            best_official = lap
 
-    lap_nos = sorted(grouped.keys()) if lap_no is None else (
-        [lap_no] if lap_no in grouped else [])
-    events: list[dict[str, Any]] = []
+    lap_nos = sorted(grouped)
+    events = list(_position_events(detector, store, grouped))
     for ln in lap_nos:
         fs = grouped[ln]
         if len(fs) < 2:
@@ -3227,30 +3403,17 @@ def _events_compute(det, path: Path, grouped: dict, store: "FrameStore",
         # 滑移 / 碰撞 / 刹车 / 大油门类。不走 detect_offtrack：
         # OFF_TRACK 由走线偏差主导（见下），检测器自带的「低速+高滑移」
         # 判据只在偏差不可信时兜底。
-        # 先算进站：它的时间窗要用来排除"进站期间掉的名次"。
-        pit_evs = detector.detect_pit_like(samples)
         evs = (detector.detect_impact(samples)
                + detector.detect_spin(samples)
                + detector.detect_hard_braking(samples)
                + detector.detect_tyre_abuse(samples)
                + detector.detect_heavy_throttle(samples)
                + detector.detect_curb(samples)
-               + pit_evs
-               + detector.detect_position_changes(
-                   samples,
-                   exclude_windows=[(e.t_start, e.t_end) for e in pit_evs]))
-        for e in evs:
-            events.append({
-                "lap": ln, "t_rel": round(e.t_start - t0, 3),
-                "t_end_rel": round(e.t_end - t0, 3),
-                "type": e.type.value,
-                "confidence": round(e.confidence, 3),
-                "evidence": e.evidence, "hint": e.comment_hint,
-                "src": "telemetry",
-            })
+               + detector.detect_pit_like(samples))
+        events.extend(_telemetry_event(e, ln, t0) for e in evs)
         # —— OFF_TRACK：|dlat|>5m 的持续段（session_deviation 的 memo 复用，
         #    走线偏差卡片看过同一圈就 0ms）——
-        dev = session_deviation(path, ref_lap=best_lap, cmp_lap=ln)
+        dev = _store_deviation(store, grouped, results, best_lap, ln)
         if dev.get("reliable"):
             pts = gt7analysis.lap_samples(fs)
             for run in dev.get("offtrack_runs") or []:
@@ -3281,7 +3444,8 @@ def _events_compute(det, path: Path, grouped: dict, store: "FrameStore",
     events.sort(key=lambda e: (e["lap"], e["t_rel"]))
     # 每圈时长（秒）：前端给时间条定刻度用（条的全宽 = 该圈时长）
     lap_durs = {int(ln): round(fs[-1].get("t") - fs[0].get("t"), 3)
-                for ln, fs in grouped.items() if len(fs) >= 2}
+                for ln, fs in grouped.items() if len(fs) >= 2
+                and fs[-1].get("t") is not None and fs[0].get("t") is not None}
     calib_out = {k: calib.get(k) for k in
                  ("available", "front_m", "rear_m", "ratio", "ok", "reason")}
     if calib_out.get("front_m") is not None:
@@ -3290,10 +3454,9 @@ def _events_compute(det, path: Path, grouped: dict, store: "FrameStore",
     return {
         "available": True,
         "calibration": calib_out,
-        "laps": (sorted(int(n) for n in grouped.keys())
-                 if lap_no is None else [int(lap_no)]),
+        "laps": lap_nos,
         "lap_durs": lap_durs,
-        "lap_scope": int(lap_no) if lap_no else 0,
+        "lap_scope": 0,
         "events": events,
         "type_names": _EVENT_TYPE_NAMES,
         # 阈值透明化：API 消费方要知道事件是按什么门槛判出来的
@@ -3320,18 +3483,22 @@ def session_events(path: Path, lap_no: int | None = None) -> dict[str, Any]:
         return {"available": False,
                 "reason": _DETECTOR_ERR or "gt7-event-detector.py 加载失败"}
     try:
-        laps_list, grouped, _ = _valid_laps(path)
+        _, store = _load_frames(path)
+        laps_list, grouped, _ = _store_laps(store)
     except Exception as e:
         return {"available": False, "reason": str(e)}
-    _, store = _load_frames(path)
     if not store:
         return {"available": False, "reason": "no frames"}
-    # 🔴 阈值指纹进 key：否则改完阈值仍命中旧缓存，用户以为"改了没用"。
-    fp = _threshold_fingerprint(path.parent)
-    hit = store.memo_compute(
-        ("events", lap_no, fp), lambda: _events_compute(det, path, grouped,
-                                                        store, lap_no))
-    hit = dict(hit)
+    overrides = _threshold_overrides(path.parent)
+    fp = _threshold_fingerprint(path.parent, overrides)
+    current = _current_lap(path, store)
+    hit = dict(store.memo_compute(
+        ("events", fp, current),
+        lambda: _events_compute(det, grouped, store, overrides, current)))
+    if lap_no is not None:
+        hit["laps"] = [int(lap_no)]
+        hit["lap_scope"] = int(lap_no)
+        hit["events"] = [e for e in hit["events"] if e["lap"] == lap_no]
     hit["laps_list"] = [int(x["lap"]) for x in laps_list]
     return hit
 
@@ -3460,76 +3627,59 @@ def session_highlights(path: Path, top: int = 10, pad_before: float = 2.0,
 
 def _pit_compute(path: Path, grouped: dict, laps_list: list) -> dict[str, Any]:
     """session_pitstops 的慢路径（结果由调用方记忆化）。"""
-    # 动力类型：gas_capacity == 0 → 纯电（与 recorder.classify_powertrain 同判据）。
-    # 电车的 gas_level 是剩余电量 kWh，进站**不加油**，环跳判据不成立。
-    # 取全场最常见容量（个别帧可能缺席）。
-    caps = [f.get("gas_capacity") for fs in grouped.values() for f in fs]
-    caps = [c for c in caps if c is not None]
-    cap = max(set(caps), key=caps.count) if caps else None
-    is_ev = (cap is not None and cap <= 1e-3)
-
-    lap_nos = sorted(grouped.keys())
+    from collections import Counter
+    lap_nos = sorted(grouped)
+    caps = Counter(_capacity(f) for fs in grouped.values() for f in fs)
+    caps.pop(None, None)
+    cap = caps.most_common(1)[0][0] if caps else None
+    hint = grouped[lap_nos[0]][0].get("powertrain")
+    powertrain = gt7_laps.powertrain_of(cap, hint)
+    raw_unit = "kWh" if cap == 0 else ("L" if cap else None)
     pitstops: list[dict[str, Any]] = []
     stints: list[dict[str, Any]] = []
-
-    # —— 进站检测：油量环跳（🔴 电车不检测：进站不加油，电量回升可能来自
-    #    再生回充等与进站无关的语义，环跳判据不成立）——
-    # 油量只会单调下降（消耗），唯一的大幅上升就是进站加油。
-    # 本场实测：2.84 → 100.0 的一次环跳 = 进站加油，判据干净。
-    PIT_JUMP = 5.0     # 比上一帧高出 5%（或 5 个单位）以上判为加油
-    prev_gas = None
-    prev_lap = None
-    prev_t = None
-    if not is_ev:
-        for ln in lap_nos:
-            for f in grouped[ln]:
-                g = f.get("gas_level")
-                t = f.get("t") or 0.0
-                if g is not None and prev_gas is not None \
-                        and g - prev_gas > PIT_JUMP:
-                    pitstops.append({
-                        "lap": int(ln),          # 出站圈（加油后第一帧所在圈）
-                        "prev_lap": int(prev_lap) if prev_lap else int(ln),
-                        "t_rel": round(t - (grouped[ln][0].get("t") or t), 3),
-                        "before": round(prev_gas, 2),
-                        "after": round(g, 2),
-                    })
-                if g is not None:
-                    prev_gas, prev_lap, prev_t = g, ln, t
-
-    # —— stint 切分：进站点把圈序列切段 ——
-    # 每段：起止圈 / 帧跨度时长 / 段首段末油量 / 段内均耗。
-    # （进站帧落在出站圈，所以该圈属于**新段**——段界 = 进站帧所在圈。）
-    cut_laps = {p["lap"] for p in pitstops}
-    segs: list[list[int]] = []
-    cur: list[int] = []
+    previous = prev_lap = None
     for ln in lap_nos:
-        if ln in cut_laps and cur:
-            segs.append(cur)
-            cur = []
-        cur.append(ln)
-    if cur:
-        segs.append(cur)
-    for i, seg in enumerate(segs):
-        fs = [f for ln in seg for f in grouped[ln]]
-        if not fs:
-            continue
-        gs = [f.get("gas_level") for f in fs if f.get("gas_level") is not None]
-        g_start, g_end = (gs[0], gs[-1]) if gs else (None, None)
-        used = (g_start - g_end) if (g_start is not None and g_end is not None) \
-            else None
-        dur = (fs[-1].get("t") or 0.0) - (fs[0].get("t") or 0.0)
+        if prev_lap is not None and ln != prev_lap + 1:
+            previous = None
+        t0 = grouped[ln][0].get("t") or 0.0
+        for f in grouped[ln]:
+            # 缺读数或容量变化时不能跨越缺口推断加油。
+            gas = f.get("gas_level") if _capacity(f) == cap else None
+            if gt7_laps.refill(previous, gas, cap):
+                pitstops.append({
+                    "lap": int(ln), "prev_lap": int(prev_lap),
+                    "t_rel": round((f.get("t") or 0.0) - t0, 3),
+                    "before": round(previous, 2), "after": round(gas, 2),
+                })
+            previous, prev_lap = gas, ln
+
+    # 仍按整圈切段。段界补给已包含在段首量中，段内补给则逐笔计入。
+    cut_laps = {p["lap"] for p in pitstops}
+    segments = []
+    for ln in lap_nos:
+        if not segments or ln in cut_laps:
+            segments.append([])
+        segments[-1].append(ln)
+    for i, seg in enumerate(segments):
+        first, last = grouped[seg[0]][0], grouped[seg[-1]][-1]
+        balance = gt7_laps.FuelBalance(cap)
+        if seg[-1] - seg[0] + 1 != len(seg):
+            balance.error = "missing_lap"
+        for ln in seg:
+            for frame in grouped[ln]:
+                balance.observe(frame.get("gas_level"), _capacity(frame))
+        used, reason = balance.consumption()
+        per_lap = used / len(seg) if used is not None else None
         stints.append({
-            "stint": i + 1,
-            "from_lap": int(seg[0]), "to_lap": int(seg[-1]),
+            "stint": i + 1, "from_lap": int(seg[0]), "to_lap": int(seg[-1]),
             "laps": len(seg),
-            "dur_s": round(dur, 1),
-            "gas_start": g_start, "gas_end": g_end,
+            "dur_s": round((last.get("t") or 0.0) - (first.get("t") or 0.0), 1),
+            "gas_start": first.get("gas_level"), "gas_end": last.get("gas_level"),
             "fuel_used": round(used, 2) if used is not None else None,
-            "fuel_per_lap": (round(used / len(seg), 2)
-                             if used is not None and seg else None),
-            # 该段是不是从进站出来的（第一段 = 起步，不算进站后）
-            "after_stop": i > 0,
+            "fuel_per_lap": round(per_lap, 2) if per_lap is not None else None,
+            "fuel_used_pct": gt7_laps.fuel_value(used, cap, 2) if cap else None,
+            "fuel_per_lap_pct": gt7_laps.fuel_value(per_lap, cap, 2) if cap else None,
+            "fuel_reason": reason, "after_stop": i > 0,
         })
 
     # —— 实时名次：quali_pos(0x84) 在比赛中 = 当前名次（逐帧变化）——
@@ -3558,7 +3708,9 @@ def _pit_compute(path: Path, grouped: dict, laps_list: list) -> dict[str, Any]:
             positions.append({"lap": int(ln), "pos": int(prev_pos)})
     return {
         "available": True,
-        "powertrain": "electric" if is_ev else "fuel",
+        "powertrain": powertrain,
+        "fuel_raw_unit": raw_unit,
+        "fuel_unit": gt7_laps.fuel_unit(cap),
         "pitstops": pitstops,
         "stints": stints,
         "positions": positions,
@@ -3574,7 +3726,7 @@ def session_pitstops(path: Path) -> dict[str, Any]:
     """进站策略与名次：进站检测 / stint 分析 / 实时名次时间线。
 
     三块数据一次算完（全部来自广播已有的帧字段，不依赖协议没有的东西）：
-      · 进站 = 油量环跳（gas_level 比上一帧高 >5）。GT7 油量只会单调消耗，
+      · 进站 = 油量比上一帧高出超过 5 个百分点。GT7 油量只会单调消耗，
         唯一的大幅上升就是进站加油；电车（gas_capacity==0）不检测。
       · stint = 进站点切开的连续跑段，每段给起止圈 / 均耗。
       · 名次 = quali_pos(0x84) 在比赛中是**当前名次**（逐帧实时变，实测
@@ -3583,13 +3735,11 @@ def session_pitstops(path: Path) -> dict[str, Any]:
     🔴 结果按场次记忆化（全场帧遍历一遍，冷 ~0.3s），命中 0ms。
     """
     try:
-        laps_list, grouped, _ = _valid_laps(path)
+        _, store = _load_frames(path)
+        laps_list, grouped, _ = _store_laps(store)
     except Exception as e:
         return {"available": False, "reason": str(e)}
     if not grouped:
-        return {"available": False, "reason": "no frames"}
-    _, store = _load_frames(path)
-    if not store:
         return {"available": False, "reason": "no frames"}
     return store.memo_compute(
         ("pitstops",), lambda: _pit_compute(path, grouped, laps_list))
@@ -3623,6 +3773,14 @@ def _steer_deg(latest: dict[str, Any]) -> float | None:
     return round((left + right) / 2 * 180 / math.pi, 2)
 
 
+def _completed_laps(state: dict) -> int:
+    total = state.get("completed_laps")
+    if type(total) is int and total >= 0:
+        return total
+    rows = state.get("lap_times") or []
+    return rows[-1][0] if rows else 0
+
+
 def _v1_live(snap: dict[str, Any]) -> dict[str, Any]:
     """把内部 snapshot 映射成对外稳定结构。
 
@@ -3644,6 +3802,7 @@ def _v1_live(snap: dict[str, Any]) -> dict[str, Any]:
         for f in snap.get("history", [])
     ]
     lts = snap.get("lap_times") or []
+    energy = _live_energy(L, snap)
     return {
         "meta": {
             "api_version": 1,
@@ -3656,9 +3815,14 @@ def _v1_live(snap: dict[str, Any]) -> dict[str, Any]:
             "frames": snap.get("frames", 0),
             "duration_s": snap.get("session_duration", 0),
             "max_speed_kph": snap.get("session_max_speed", 0.0),
-            "completed_laps": lts[-1][0] if lts else 0,
-            "lap_times": lts,           # [[第几圈, 毫秒], ...]
-            "lap_fuel": snap.get("lap_fuel", []),   # [[第几圈, 油耗%], ...]
+            "completed_laps": _completed_laps(snap),
+            "lap_numbers": snap.get("lap_numbers", []),
+            "lap_times": lts,           # [[冲线序号, 毫秒], ...]
+            "lap_started_at": snap.get("lap_started_at", 0.0),
+            "lap_time_updates": snap.get("lap_time_updates"),
+            "lap_time_missing": snap.get("lap_time_missing"),
+            "lap_fuel": energy["lap_fuel"],
+            "fuel_unit": energy["fuel_unit"],
         },
         "car": {
             "speed_kph": L.get("speed_kph", 0.0),
@@ -3694,13 +3858,14 @@ def _v1_live(snap: dict[str, Any]) -> dict[str, Any]:
             # 这两个是 null，一眼能看出当前是哪种来源。
             "sway_ms2": L.get("sway"),
             "surge_ms2": L.get("surge"),
-            "fuel_pct": L.get("gas_level", 0.0),
-            "fuel_capacity_l": L.get("gas_capacity", 0.0),
+            "fuel_pct": energy["fuel_pct"],
+            "fuel_unit": energy["fuel_unit"],
+            "fuel_capacity_l": L.get("gas_capacity"),
             # —— 动力类型与能量（新增，稳定承诺）——
             # powertrain: fuel / electric / kart。electric 时 fuel_pct 是**剩余电量 kWh**，
             #            fuel_capacity_l 为 0。energy_recovery 仅在扩展包(~)时有值，
             #            默认格式 A 恒为 0（不代表没有回收，而是协议没给）。
-            "powertrain": snap.get("powertrain", "fuel"),
+            "powertrain": energy["powertrain"],
             "energy_recovery": L.get("energy_recovery", 0.0),
             "max_energy_recovery": snap.get("max_energy_recovery", 0.0),
             "throttle_filtered": L.get("throttle_filtered", 0.0),
@@ -3805,7 +3970,7 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 |---|---|---|
 | GET | `/api/v1/sessions` | 历史场次文件列表 |
 | GET | `/api/v1/sessions/<文件名>` | 指定场次的统计摘要 |
-| GET | `/api/v1/sessions/<文件名>/download` | 下载原始 jsonl（attachment） |
+| GET | `/api/v1/sessions/<文件名>/download` | 按打开时的字节数下载原始文件，归档后返回 gzip 附件 |
 | POST | `/api/v1/sessions/<文件名>/favorite` | 收藏/取消收藏，body `{"value": true}` |
 | POST | `/api/v1/sessions/<文件名>/rename` | 改名，body `{"value": "新名称"}` |
 | POST | `/api/v1/sessions/<文件名>/archive` | 手动归档：就地压成无损 `.jsonl.gz`（正在录制的场次返回 400） |
@@ -3846,11 +4011,12 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/v1/trash/purge` | 清空回收站（彻底删除全部） |
+| POST | `/api/v1/trash/purge` | 彻底删除已核验的回收站条目，返回 `purged` 和 `skipped` |
 | POST | `/api/v1/trash/<文件名>/restore` | 从回收站恢复场次到列表 |
 | POST | `/api/v1/trash/<文件名>/delete` | 彻底删除回收站中的单个场次 |
 | GET | `/api/v1/settings` | 回收站保留期/清单、归档保留期与场次命名模板 |
-| POST | `/api/v1/settings/trash-retention` | 回收站保留天数，body `{"value": 30}`（0=永不清理） |
+| POST | `/api/v1/settings/trash-retention` | 回收站保留天数，body `{"value": 30}`（0 关闭自动清理） |
+| POST | `/api/v1/settings/auto-trash` | 自动移入无完成圈的场次，body `{"value": true}` 启用，`false` 仅预览（默认） |
 | POST | `/api/v1/settings/name-template` | 场次默认命名模板，body `{"value": "{车型} {时间} {最快圈}"}` |
 | POST | `/api/v1/settings/archive-after` | 自动归档保留天数，body `{"value": 30}`（0=不自动归档） |
 | POST | `/api/v1/settings/event-thresholds` | 事件阈值，body `{"values": {"spin_lat_g": 1.2}}`；值传 `null` 表示恢复该键默认。未知键 / 非数字返回 400 |
@@ -3871,27 +4037,53 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 > 自己用的**内部接口**，不在 v1 承诺范围内（不保证兼容），这里不展开。
 >
 > 只有一个例外值得说明，因为自己写采集脚本时会用到 ——
-> `GET /api/state` 支持三个查询参数：
+> `GET /api/state` 支持以下查询参数。
 >
 > | 参数 | 默认 | 说明 |
 > |---|---|---|
 > | `frames` | 300 | 返回最近多少帧（夹在 10–600） |
 > | `since` | 无 | 只返回序号 `q` 大于它的帧（增量），用于减少重复传输 |
+> | `since_session` | 无 | 配合 `since` 传上次收到的 `history_session_id`，场次不符或序号回退时直接返回当前窗口 |
 > | `full` | 无 | `1` / `true` / `yes` 时**忽略 `since`**，强制返回整个窗口 |
 >
 > `full=1` 是给"刚从休眠唤醒、或网络断过一段，想立刻拿一份完整快照"
 > 的场景准备的。不加它也能拿到全量（每 20 次写入会有一帧全量），
 > 但那样得等一个周期；而消费方又没法自己算该等多久 —— `q` 是接收器
 > 的序号，不是它自己的进度。
+>
+> 换场后 `q` 可以继续递增。`history_session_id` 改变或 `seq` 回退时，用返回的新窗口替换本地曲线。仅传 `since` 时仍只返回更大的序号，换场后请用 `full=1` 补齐。旧版状态可能没有场次标识。
 
 `favorite` 与 `custom_name` 会合并在 `GET /api/v1/sessions` 的返回里
 （`favorite: bool`、`custom_name: string`），收藏的场次排在最前。
 列表每项还带 `car_name`（车型短名，从 `cars.csv` 查 ShortName，
 同目录的 `cars_extra.csv` 手工补充表优先，都查不到为 `CAR-ID-<码>`）。
-`anomalous: bool` 表示异常场次（没有任何完成圈 / 唯一圈 <20s，多为菜单、停车场、
-刚点火的残片）。这类场次在「历史场次」页加载时会**自动归档到下方回收站**（可恢复，
-保留期内可一键恢复），因此主列表里通常看不到它们；回收站卡片内可勾选「只看异常场次」
-单独筛出这些异常项。进行中的活场不会被误移（靠 status.json 的录制状态保护）。
+### 场次状态和回收站
+
+`GET /api/v1/sessions` 的每项包含以下字段。较早的服务可能省略这些字段。
+
+| 字段 | 含义 |
+|---|---|
+| `live` | 最多一项为真。用配置的状态文件、最近 5 秒的收包时间、正在录制的文件名和身份判断。暂停时重复帧仍刷新收包时间 |
+| `storage_state` | `OPEN` 尚未确认关闭，`CLOSED` 已关闭，`PENDING` 等待对账，`UNKNOWN` 未登记、状态不可读或文件不匹配。回收站已登记项为 `TRASHED` |
+| `revision` | 场次标识与当前代次组成的不透明字符串，无法确定时为 `null`。归档、移入和恢复后会更新 |
+| `read_error` | 正常时为 `null`。`incomplete_read` 表示读取未完成，`corrupt` 表示解析或压缩校验失败，`io_error` 表示文件读取失败 |
+| `anomalous` | 完整扫描后未发现有效完成圈，沿用 20 秒门槛。读取失败的文件不会据此标记为异常 |
+| `auto_trash_candidate` | 已确认关闭、无有效完成圈且没有恢复豁免，满足自动移入的预览条件 |
+| `keep_restored` | 显式恢复后为真，刷新、重启或压缩后仍保留。仍可手动删除 |
+
+`live=false` 可能只表示暂时断线。只有 `CLOSED` 场次可以归档或移入回收站。
+旧文件可浏览，停录并备份后使用 `python gt7-recorder.py storage migrate --root ./data` 预览，确认后加 `--apply` 登记。
+`GET /api/v1/settings` 中的 `auto_trash_enabled` 默认是 `false`。启用后，列表请求会再次独立扫描候选文件，确认版本和内容后才移入回收站。
+
+归档、移入、恢复或彻底删除单个文件时，建议在 POST 请求体中传入列表返回的 `{"revision":"…"}`。
+显式提供的 `revision` 必须是非空字符串。`null`、空串或类型错误返回 400，版本过期返回 409。
+清空回收站时传入 `{"revisions":{"X.jsonl.gz":"…"}}`，只删除清单内且版本匹配的文件，以免影响后来移入的记录。
+服务端返回 `purged`（已删除数量）和 `skipped`（跳过数量）。对于旧客户端的空请求体或 `{}`，服务端在读取请求体前记录目标版本或回收站清单，提交时再次检查。等待期间移入或同名替换的文件不会被删除。
+文件未确认关闭返回 400 和 `reason=recording`，找不到文件返回 404，未登记、版本过期、待对账或重名冲突返回 409，锁忙返回 503。发生冲突后应刷新清单再确认。
+
+`GET /api/v1/settings` 的 `trash` 数组保留 `name`、`modified`、`size_kb` 和 `anomalous`，并提供 `storage_state`、`revision`、`read_error`、`trashed_at` 和 `time_source`。
+`modified` 仍是文件修改时间。保留期从 `trashed_at`（Unix 秒）起算，`time_source` 为 `delete` 或 `migration`。旧回收站文件从登记时起获得完整保留期。
+时间未知时 API 返回 `null`，自动清理跳过该项。恢复后再删除会重新计时。手动彻底删除及清空回收站会跳过期限检查，仍须核验文件身份。
 
 ### 参数
 
@@ -3917,9 +4109,22 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 | `frames` | int | 本场已落盘帧数 |
 | `duration_s` | float | 本场时长（秒） |
 | `max_speed_kph` | float | 本场极速（km/h） |
-| `completed_laps` | int | 已完成圈数 |
-| `lap_times` | array | `[[第几圈, 圈速毫秒], ...]` |
-| `lap_started_at` | float | 当前圈起点的墙上时刻（秒，time.time()）。接收器每次冲线更新；仪表盘用它反推上一圈用时，作为 GT7 不报 last_lap 时的兜底圈速来源 |
+| `completed_laps` | int | 本场累计冲线次数，成绩缺失也计数。旧状态回退到最后一条成绩的序号 |
+| `lap_numbers` | array | `[[冲线序号, 游戏圈号], ...]`，中途开录时首个游戏圈号可能大于 1 |
+| `lap_times` | array | `[[冲线序号, 官方毫秒], ...]`，未收到有效成绩时该序号缺席 |
+| `lap_started_at` | float | 当前圈起点的 Unix 秒数，旧版缺失时为 0 |
+| `lap_time_updates` / `lap_time_missing` | int 或 null | 延迟补录或更正次数 / 暂无成绩的冲线次数，旧版可能为 `null` |
+| `lap_fuel` | array | `[[冲线序号, 每圈消耗], ...]`，缺读数或燃油净消耗异常时该值为 `null` |
+| `fuel_unit` | string 或 null | `pct` 表示每圈消耗的油箱容量百分点，`kWh` 表示净电耗，回充时可为负数 |
+
+`GET /api/v1/laps` 也返回 `completed_laps`、`lap_numbers`、`lap_times` 和本场 `best_lap_ms`。每种明细只保留最近 60 条，按冲线序号关联。明细滚动后总数和本场最快成绩仍保留。
+
+同场有效圈号为 1 至 64999。按采集顺序从第 n 圈进入第 n+1 圈才记一次冲线，开录、缺圈和回退只建立新基准。成绩取新圈前 5 个有效采样中 20000 至 3600000 毫秒的 `last_lap_ms`。若首个值与上次相同，先按平局记下，窗口内出现不同的有效值就原位更正一次。超过窗口仍相同时保留平局。仅凭这一字段无法区分真实平局与一直未刷新的旧值。
+
+### 历史统计 `GET /api/v1/sessions/<文件名>`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
 | `car_code` | int | 车型码（全场非 0 众数；读不到为 0） |
 | `car_name` | string | 车型短名，`cars.csv` 查 ShortName（`cars_extra.csv` 补充表优先），查不到为 `CAR-ID-<码>` |
 | `car_maker` | string | 品牌名（内置厂商表）；查不到为空串 |
@@ -3932,11 +4137,11 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 |---|---|---|
 | `lap` | int | 圈号 |
 | `time` | float | 圈速（秒） |
-| `incomplete` | bool | true = 该圈数据不足 20s，判为不完整（不计入 best_lap） |
+| `time_source` | string | `official` 优先使用冲线成绩，缺失时用 `span` |
+| `span_s` / `dist_m` | float | 原始帧跨度（秒）和距离（米） |
+| `incomplete` / `reason` | bool / string | 未入选时返回 `true` 和原因 `too_short`、`incomplete_distance` 或 `lap_in_progress` |
 
-> 圈速/赛道线分析统一走 `clean_laps` 剔除假圈：前圈（开局排队静止）、
-> 末圈（完赛滑行离场）、菜单态（lap=65535），以圈距离偏离中位数判假。
-> 列表与详情里的圈速表都不再出现这些假圈。
+历史分析在剔除离场帧前提取冲线成绩。用时至少 20 秒、通过圈长完整性检查且已结束的圈才参与最快圈、对比和参考线选择。同成绩优先取圈号较小者。中间残圈仍可通过逐帧接口和 CSV 查看。没有合格走线的场次在参考线结果的 `skipped` 中说明原因。
 
 ### `car`（速度/温度/开度等的单位都标在字段名里）
 | 字段 | 单位 | 说明 |
@@ -3960,8 +4165,9 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 | `surface` | string | 四轮路面材质，4 个字符（FL/FR/RL/RR）：`T`=铺装 `C`=路肩 `G`=草地 `s`=砂石/泥地（小写），如 `TCTC`。没见过的字符照原样返回。**仅格式 C 有**，其余为 `null` |
 | `sway_ms2` | m/s² | 游戏直接给的**横向**加速度，**正 = 右转**。**仅格式 B/C 有** |
 | `surge_ms2` | m/s² | 游戏直接给的**纵向**加速度，正 = 加速、负 = 刹车。**仅格式 B/C 有** |
-| `fuel_pct` | 0~100 | 剩余油量百分比；**纯电车时是剩余电量 kWh**（看 `powertrain`） |
-| `fuel_capacity_l` | 升 | 油箱容量（纯电为 0） |
+| `fuel_pct` | % 或 kWh | 燃油车、混动和卡丁车取 `100 × gas_level / gas_capacity`。电车返回剩余 kWh。数据不足时为 `null` |
+| `fuel_unit` | string 或 null | `pct`、`kWh` 或未知。容量 5 L、余量 2.5 L 时返回 `50` 和 `pct` |
+| `fuel_capacity_l` | 升 | 原始油箱容量，纯电为 0，未提供时为 `null` |
 | `powertrain` | 枚举 | 动力类型：`fuel`（燃油/混动）/ `electric`（纯电）/ `kart` |
 | `energy_recovery` | kW 量级 | 能量回收功率；**仅扩展包(~)有值**，默认格式 A 恒为 0 |
 | `max_energy_recovery` | kW 量级 | 本场能量回收峰值 |
@@ -4040,7 +4246,7 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 | `GET /api/v1/sessions/<文件名>/raceline?lap=N` | 第 N 圈的**行车轨迹**（踏板 + G 力两套着色通道）；`lap` 缺省 = 最快圈 |
 | `GET /api/v1/sessions/<文件名>/sectors?n=4` | **分段计时 + 理论最快圈**；`n` = 段数（2~10，缺省 4） |
 | `GET /api/v1/sessions/<文件名>/slip?max_points=120` | **轮胎滑移**：空转 / 抱死检测；每圈曲线最多 `max_points` 点 |
-| `GET /api/v1/sessions/<文件名>/deviation?ref_lap=&cmp_lap=&step=5` | **走线偏差**：本圈相对参考圈的逐米横向偏移热力图；`ref_lap` 缺省 = 最快圈，`cmp_lap` 缺省 = 最后一圈 |
+| `GET /api/v1/sessions/<文件名>/deviation?ref_lap=&cmp_lap=&step=5` | **走线偏差**：本圈相对参考圈的逐米横向偏移热力图；默认用最快完整圈与其余完整圈中最后一圈比较 |
 | `GET /api/v1/sessions/<文件名>/events?lap=N` | **驾驶事件时间线**：打滑 / 碰撞 / 极限刹车 / 轮胎滥用 / 大油门 / 出界 / 压路肩；`lap` 缺省 = 全部圈 |
 | `GET /api/v1/sessions/<文件名>/highlights?top=10&pad_before=2&pad_after=1.5&min_score=0&types=&lap=` | **集锦剪辑时间轴**：事件按 `置信度×类型权重` 排序，每段给出可直接喂 ffmpeg 的 `clip_start` / `duration`（含前后留白）。`top=0` = 不限；`types` 逗号分隔过滤 |
 | `GET /api/v1/sessions/<文件名>/video` | **录像↔遥测锚点**：读取当前绑定（文件 / `offset_s` / 换算好的起止时刻） |
@@ -4060,7 +4266,7 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 | `thr` / `brk` | 油门 / 刹车开度 | %（0~100） |
 | `gear` | 档位 | — |
 | `glat` / `glon` | 横向 / 纵向 G（沿用游戏内 `g_force` 的横向在前定义） | g |
-| `fuel` | 油量百分比；纯电车无此口径时为 `null` | % |
+| `fuel` | 容量归一化的油量。纯电或读数不足时为 `null`，CSV 留空。空油箱为 0 | % |
 | `lap` | 圈号；`0` 表示尚未进入计时圈（菜单态哨兵 `0xFFFF` 也归一为 `0`） | — |
 
 `series` 额外返回 `laps[]`（每圈 `lap` / `t0` / `dur` / `frames`）、
@@ -4102,9 +4308,7 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 > 见「回收站与设置」一节。
 
 
-这两张卡片回答的是「我还能快多少」和「我的胎是怎么被糟蹋的」。
-两个接口都只依赖场次文件内容，服务端按场次记忆化，所以重复请求几乎零成本
-（实测首次 0.39s / 0.53s，命中缓存后 4ms / 6ms）。
+接口按场次文件版本缓存。分段缓存也区分当前圈及录制状态。
 
 ### `GET /api/v1/sessions/<文件名>/sectors?n=4` —— 分段计时 / 理论最快圈
 
@@ -4115,27 +4319,21 @@ API_DOCS_MD = """# GT7 遥测公开 API v1
 | 字段 | 说明 |
 |---|---|
 | `n_sectors` / `tol` / `dist_tol` | 段数 / 圈速容差（0.05）/ 圈长容差（0.03） |
-| `ref_dist_m` | 圈长中位数，圈长与它比对判断是否跑满整圈 |
+| `ref_dist_m` | 完整圈的基准距离，用于更严格的分段比较 |
 | `actual_best_lap` / `actual_best_s` | 实际最快圈号 / 圈速 |
 | `theoretical_best_s` | 理论最快圈（各段最快用时之和） |
 | `potential_gain_s` / `potential_gain_pct` | 潜在空间 = 实际最快 − 理论最快 |
 | `best_each_s[]` | 每段的场次最快用时 |
 | `counted_laps[]` | 参与计算理论值的可信圈 |
-| `partial_laps[]` | 圈长偏离中位数 >`dist_tol` 的圈，不给 `deltas` |
-| `reliable` / `note` | 理论值是否可信；不可信时 `note` 写明原因 |
-| `laps[]` | 逐圈 `{lap, total_s, dist_m, sectors[], counted, is_best, partial, deltas[]}` |
+| `partial_laps[]` | 距离不完整或偏离基准超过 `dist_tol` 的圈 |
+| `reliable` / `reason` / `note` | 是否能给出可信的理论值、原因码和说明 |
+| `laps[]` | 逐圈含 `lap`、`total_s`、`time_source`、`span_s`、`dist_m`、`sectors`、`counted`、`is_best`、`partial`、`reliable`、`reason`，可对比时附 `deltas` |
 
-两条口径必须**先过滤再计算**，否则数字会骗人：
+实际最快圈按历史统计口径选取。理论成绩还需要距离偏差不超过 3%、用时不超过最快圈的 105%，且驾驶时间可还原。若实际最快圈不可比或可计入圈少于两圈，保留实际成绩，`reliable=false`，理论值和提升量为 `null`，`best_each_s` 和 `counted_laps` 为空。无法比较的行用 `null` 填充分段，不提供分段差值。
 
-- **异常圈**：冲出赛道 / 进站 / 打转的圈里，某一小段可能"恰好很快"，把理论值
-  拉到不真实地低。实测同一场 23 圈不过滤得到 `+8.48%` 的假空间，只留
-  ≤最快圈×1.05 的 5 圈才是真实的 `+0.71%`。所以 `reliable` 只在可信圈
-  ≥2 个时为 `true`，否则宁可空着也不给一个会骗人的数字。
-- **残缺圈**：段边界按各圈**自己的**圈长等分，只有跑满整圈的圈边界才对得齐。
-  实测第 1 圈只有 6129.6m（最快圈 6937.8m，录像从半圈处开始），它的第 1 段
-  插出 25.2s，比全场最快的 33.2s 还"快" 8 秒 —— 纯属边界错位。更要紧的是
-  圈长偏短的圈**总时长也偏短，完全可能被选成 `actual_best`**，所以这一步
-  排在选最快圈**之前**，不只是从统计圈里剔掉。
+分段和圈间差共用驾驶时间。只在区间左端有明确的 `paused=true` 或 `flags & 0x02` 且时间与位置一致时，才扣除可定位的停顿。暂停时距停下位置不超过 0.5 米的坐标抖动不累加为行驶距离。原始坐标保留。标记损坏或互相矛盾时返回 `pause_conflict`。停车、低速和大间隔本身都无法证明暂停。`t`、`t_rel`、`span_s`、录像锚点和高光使用原始时间。
+
+设非暂停正间隔排除离群点后的中位数为 Δ。样本不足、时间倒退、标记冲突、位置异常、未解释间隔超过 `max(1 秒, 5Δ)` 或驾驶时长与官方值相差超过 `max(0.1 秒, 2Δ)` 时，返回对应的不可比原因。只在采样误差内对齐终点。若有暂停但缺官方用时，成绩只能取含暂停的跨度，该圈不参与理论提升计算。
 
 > `theoretical_best_s < actual_best_s` 是**正常**的，不要当 bug「修」成相等。
 > 残余偏差：同为完整圈时圈长仍有约 ±0.3% 的差（本次 5 个可信圈 6936~6960m），
@@ -4191,10 +4389,12 @@ POST /api/v1/tracks/1/ref-line
 做的事：
 
 1. 取该赛道挂靠的场次（新的优先，最多 `max_sessions` 场）；
-2. 每场取**最快圈**（优先 GT7 官方 `last_lap_ms`，与列表/详情同一口径）；
+2. 每场按用时和圈号选择有可用走线的最快完整圈。跳过损坏文件、录制中的文件以及身份或版本不符的已登记文件。无录制协议标记的旧场次仍可只读分析。
 3. 每圈按弧长等距重采样成 120 点（5km 赛道约每 42m 一个点）；
 4. 先按圈长剔除偏离中位数 >3% 的走线（跑错路线/多绕一段）；
-5. 剩下的**逐点取中位数**（不是平均 —— 一场冲出赛道就会把平均整体拉偏）。
+5. 剩下的走线逐点取中位数，减小单圈偏离的影响。
+
+写入前会复查来源文件的版本和赛道归属。来源发生变更时返回 409，保留上次成功生成的参考走线。若只修改了赛道名称，使用最新名称。
 
 返回：
 
@@ -4243,7 +4443,7 @@ spread 1.07m (p95 2.49m)   圈长 CV 0.0004
 
 | 字段 | 说明 |
 |---|---|
-| `ref_lap` / `cmp_lap` | 参考圈 / 对比圈；缺省 `ref_lap` = 最快圈、`cmp_lap` = 最后一圈 |
+| `ref_lap` / `cmp_lap` | 默认以最快完整圈为参考，对比其余完整圈中最后一圈。显式指定残圈、进行中或不存在的圈时返回 `reliable=false` 和原因，不替换圈号 |
 | `step` | 输出网格步长（米），1~50，缺省 5 |
 | `ref_len_m` / `cur_len_m` | 参考圈 / 本圈的长度（米） |
 | `coverage` | 本圈覆盖参考线的比例；< 0.6 ⇒ 残圈 ⇒ `reliable=false` |
@@ -4332,17 +4532,10 @@ RMS 距离 ~0.006，最近的不同赛道 ~0.24（7 场实测，间隔 43 倍）
   幸存圈里挑用时最短的——最快圈走线最干净。
 - 库存 `data/tracks.json`（边车文件，jsonl 不可变）。`tracks[].name` 为空
   表示未命名，详情页显示「未命名赛道 #N」并给 ✎ 改名入口。
-- 场次→赛道映射也在这个文件里：**详情页首次打开时识别并落库**，
-  列表页只读映射展示赛道名，绝不触发识别本身（那要解析整场 jsonl）。
-- 映射带场次文件的 `sig`（mtime+size）快照：文件继续写入后快照失配，
-  下次访问自动重算指纹——录制中途被扫到而建的「半圈赛道」会在跑完后
-  自愈并回真赛道，不再永久错分。
-- **识别只对「已跑完」的场次做**（无完成圈 / 唯一圈 <20s / 正在录制的活场
-  一律不进识别队列），从源头杜绝拿半圈指纹建赛道。
-- 一场都不挂、也未被你确认过的赛道会**自动进「已归档」区**
-  （`tracks[].archived=true`，含 `archived_at`/`archived_reason`），
-  语义同场次回收站：赛道页底部折叠展示，可恢复、可彻底删除。
-  `GET /api/v1/tracks` 每项带 `archived` / `archived_at` 字段。
+- 只有 `CLOSED` 且版本仍匹配的场次可以写入新映射。列表先显示缓存，再在后台为有完成圈的场次补齐或重算。详情页和 `/track` 也可触发识别。旧文件请先停录，按存储升级说明离线登记。
+- 识别在锁外计算形状指纹，提交时重读最新赛道库并重新匹配。手工注册一次写入场次映射、名称和确认标记。并发识别保留已确认的选择。
+- 映射用 `X.jsonl` 作键，兼容旧的 `X.jsonl.gz`。两条记录冲突时保留原文件。手工注册遇到未登记、版本变化或标注冲突返回 409，锁忙返回 503。
+- 旧映射的 `sig`（修改时间和字节数）失配时，后台重算未确认的映射。改挂后原赛道没有剩余场次时会进入已归档区，可在赛道页恢复。`GET /api/v1/tracks` 每项含 `archived` 和 `archived_at`。
 - 无有效圈的场次返回 `{error}`，不落库、不影响页面。
 
 ### 赛道 BoP 与官方 logo（附加字段，可为空）
@@ -4405,6 +4598,8 @@ RMS 距离 ~0.006，最近的不同赛道 ~0.24（7 场实测，间隔 43 倍）
 | `laps` / `lap_scope` | 本次覆盖的圈号清单 / `?lap=N` 的筛选值（0 = 全场） |
 | `thresholds` | 本次检测用的全部阈值（透明化，别猜） |
 
+- `lap_record` 仅在完整圈的官方用时严格快于先前完整圈的最佳官方用时时产生。首个有效成绩建立基准。
+- `overtake` 在连续有效圈间检测稳定名次，过滤无效名次、抖动和进站窗口。无效名次会中断稳定计时，恢复后须连续满足 `position_hold_s`（默认 0.5 秒）。缺圈、重开、无效圈、时间未递增或相邻间隔超过 1 秒时重置。事件属于新稳定名次的首帧所在圈，恰好在新圈首帧变化时 `t_rel=0`。整场与单圈查询共享按文件版本和阈值缓存的结果。
 - 圈口径与圈速表 / 赛车线**共用 `clean_laps`**——检测器自带的
   `find_lap_boundaries` 不剔假圈，菜单态 / 前圈不会混进来。
 - 滑移率用前后轴分标定半径（`calibrate_wheel_radii`，与 `/slip` 同一次
@@ -4487,28 +4682,27 @@ t_video   = t_session − offset_s                  ← ffmpeg -ss 要的是这�
 
 ## 进站与名次
 
-`GET /api/v1/sessions/<文件名>/pitstops` —— 进站检测 / stint 分析 /
-实时名次时间线，三块一次算完（全场帧遍历一遍 ~0.3s，结果记忆化）。
+`GET /api/v1/sessions/<文件名>/pitstops` 返回加油记录、按整圈划分的跑段和名次时间线。
 
 | 字段 | 说明 |
 |---|---|
-| `powertrain` | `fuel` / `electric`（按全场 `gas_capacity` 众数判定；电车 `gas_capacity==0`） |
-| `pitstops[]` | `{lap(出站圈), prev_lap, t_rel(相对出站圈起点), before, after}`；判据 = 油量比上一帧高 >5 |
-| `stints[]` | 进站切开的跑段：`{stint, from_lap, to_lap, laps, dur_s, gas_start, gas_end, fuel_used, fuel_per_lap, after_stop}` |
-| `positions[]` | 每圈末名次 `{lap, pos}`（画时间线的骨架） |
-| `pos_events[]` | 名次逐帧变化：`{lap, pos, t_rel, from, delta}`；`delta<0` 超车、`>0` 被超；首个事件无 `from` |
+| `powertrain` | `fuel`、`kart`、`electric` 或 `unknown`，按可用容量和旧文件动力类型判定 |
+| `fuel_raw_unit` / `fuel_unit` | 原始单位 `L` 或 `kWh`，策略单位 `pct` 或 `kWh`，无法确定时为 `null` |
+| `pitstops[]` | `lap`、`prev_lap`、`t_rel`（圈内原始秒）、`before` 和 `after`（加油前后原始量） |
+| `stints[]` | `stint`、`from_lap`、`to_lap`、`laps`、`dur_s`、`after_stop` 和下述能量字段 |
+| `gas_start` / `gas_end` | 跑段的首末原始读数 |
+| `fuel_used` / `fuel_per_lap` | 原始单位的跑段消耗和每圈均耗，电车按净电耗计算 |
+| `fuel_used_pct` / `fuel_per_lap_pct` | 跑段和每圈消耗的油箱容量百分点，纯电为 `null` |
+| `fuel_reason` | 正常为 `null`，有缺口、容量变化或异常负油耗时给出原因，消耗字段为 `null` |
+| `positions[]` | 每圈末名次 `{lap, pos}` |
+| `pos_events[]` | 逐帧名次变化 `{lap, pos, t_rel, from, delta}`，负数为提升。需要稳定名次和进站过滤时用 `/events` |
 | `laps_list[]` / `lap_durs{}` | 有效圈号清单 / 每圈时长（秒） |
 
-- 🔴 **进站判据是油量环跳**：GT7 油量只会单调消耗（进站加油才会大幅上升）。
-  遍历范围是 `clean_laps` 的有效圈——菜单态/离场段的「油量重置回满」
-  （场次结束后 gas 回 100）**不会**被误判成进站。电车**不检测**——进站不
-  加油，电量回升可能来自再生回充，环跳判据不成立。
-- 🔴 **名次来自 `quali_pos`(0x84)**：比赛进行中它是**当前名次**（逐帧实时变，
-  实测一场 1~20 名全出现、49 次变化），不是排位成绩；0/65535 是菜单态哨兵。
-  真正的发车位在接收器开跑瞬间的快照 `grid_start` 里。
-- 🔴 **轮胎磨损广播协议里没有**（296 字节包无 wear 字段），这张卡**不含换胎
-  判定**——轮胎寿命请看游戏内 HUD 自行判断。胎温（`tyre_temp`）协议里有，
-  但列式存储未存、且温度 ≠ 磨损，不要拿它当磨损用。
+相邻有效油量上升**超过 5 个百分点**时记录加油。跑段消耗等于段首量加段内加油增量之和，再减段末量。恰在段界加油时，下一段的首量已含补给，只计算一次。每圈均耗用跑段消耗除以该段圈数。例如从 80 L 降至 75 L，补到 95 L 后降至 85 L，这段消耗 15 L。
+
+电车**不检测**加油，回充可以产生负净电耗。原始记录保留 `gas_level` 和 `gas_capacity`。实时与历史计算均使用录制文件中保留两位小数的读数判断加油。旧记录缺容量时可按明确的 `kart` 或 `electric` 补足单位。旧状态的每圈原始量只换算一次，新状态按 `fuel_unit` 读取。
+
+比赛中 `quali_pos` 为当前名次，0 和 65535 为哨兵。轮胎磨损广播协议里没有，不能据此判断换胎时机。
 
 ## 可选教练服务
 
@@ -4555,32 +4749,11 @@ t_video   = t_session − offset_s                  ← ffmpeg -ss 要的是这�
 圈长不足 200 m、或帧数不足 20、或该圈不在有效圈里时返回 `{"error": ...}`
 （额外给 `why` 与 `available_laps`），**不返回半成品关键点**。
 
-### 🔴 正在跑的那一圈不能当参考圈
+### 正在录制的圈
 
-一场正在录制的比赛里，圈号最大的那一圈还在跑：它时长更短（在 `clean_laps`
-的速度积分口径下反而"最快"）、坐标折线只覆盖半条赛道。拿它当参考，实时最近点
-定位会大面积失配 —— 实测横向误差飙到 **300 m**（≈ 车在 5 秒里跑过的距离），
-而表现形式是"偶尔算错"而不是报错。
+仅对正在录制的文件，从原始帧末尾回溯，取最后一个有效圈号，跳过 0 和 65535 等哨兵。目录中其他场次的录制状态不影响本文件。`meta.recording` 表示正在录制，`meta.in_progress_lap` 给出当前圈或 `null`。
 
-所以录制进行中时，本接口会排除**原始帧里圈号最大的那一圈**（判据取原始帧的
-最大圈号，不是 `clean_laps` 过滤后的 —— 半圈常已被当假圈剔掉，那时取过滤后的
-最大值会误伤一个跑完了的合法圈）。`meta.recording` 会说明当前是否录制中，
-`why` 为 `lap_in_progress` 时表示请求的正是那一圈，`no_lap` 表示一圈都还没跑完。
-
-**⚠️ 有一个例外必须由调用方自己兜住：本场只有一圈时。** 那时上面那条排除
-规则会把唯一的一圈也排掉（等于永远没有参考圈可用），所以接口会**退回把这一圈
-（半圈）发出去**。而这一刻 `recording` / `available_laps` 与"已经跑完一圈"时
-**长得一模一样** —— 光看"有没有拿到 profile"分不出来。所以响应里明说了：
-
-| 字段 | 含义 |
-| --- | --- |
-| `meta.in_progress` | **返回给你的这一圈还在跑**（只有上面那个例外才为 `true`）。消费方必须据此拒绝它 |
-| `meta.in_progress_lap` | 原始帧里圈号最大的那一圈（= 正在跑的那一圈；没在录制时为 `null`） |
-
-`s_m` 那套最近点定位对这个字段特别敏感：半圈的折线只覆盖半条赛道、圈长还随车
-前进一直变（实测一场里 5491 m 一路涨到 7493 m），拿它定位会得到几十米的横向
-误差（表现为"出界了"和指错位置的刹车预告），**而且只在开局那几十秒出现**，
-极难复现。
+已有可读的已结束圈时，显式请求当前圈返回 `why=lap_in_progress` 和 `available_laps`。仅有正在跑的圈时保留临时定位能力，`meta.in_progress=true`。该轨迹尚不完整，不能用于正式参考线或最快圈统计。关闭录制后按历史文件重新计算剖面。
 
 ## 使用示例
 
@@ -4623,22 +4796,33 @@ curl -o lap3.csv "http://localhost:8787/api/v1/sessions/SESSION.jsonl/csv?lap=3"
 - v1 字段**只加不改名不改单位**；将来不兼容的改动会升到 v2 并保留 v1
 - `history` 的条数上限 600；`path`/`gg` 上限 4000/1200 点
 - `frames` 的 `limit` 上限 1000；`series` 的 `max_points` 上限 6000
-- 服务器单线程 HTTP，请勿高频轮询（≥100ms 间隔为宜）
+- HTTP 服务同时处理最多 48 个连接，额外连接排队。实时轮询建议至少间隔 100 ms。
+- `/api/health` 的 `ok` 表示仪表盘能响应。`last_rx_age` 按最后一次有效遥测的接收时间计算，包括游戏暂停时的重复帧。回送心跳、短包和校验失败的报文不会维持连接状态。
 
 ## 传输与归档
+
+### 场次文件名和附件
+
+- URL 中的文件名按单个路径段做一次 UTF-8 百分号编码，可用 `encodeURIComponent(file)` 或 Python 的 `quote(file, safe="")`。查询参数也只编码一次。文件名里的加号用 `%2B`，百分号用 `%25`。JSON 请求体中的 `file` 直接传原始文件名。
+- 路径分隔符、控制字符、错误转义、非法 UTF-8、符号链接及非场次文件返回 404。回收站接口单独限定在 `_trash` 目录。
+- `/download` 用已打开的文件句柄取长度，只发送 `Content-Length` 声明的字节。录制可以继续写入，下载的末行可能尚未写完。需要完整数据时请等场次关闭。连接提前中断时丢弃不完整的附件并重试。
+- `Content-Disposition` 同时提供 ASCII 回退名 `filename` 和 UTF-8 编码的 `filename*`，客户端优先使用后者。
 
 ### 响应压缩与连接复用
 - **gzip 压缩**：客户端带 `Accept-Encoding: gzip` 时，正文（JSON / HTML / 页面）自动压缩（level 6）；附件类下载（CSV、`/download`）**不压缩**，避免浏览器把文件存成 `.gz`。可用 `--no-gzip` 启动参数关掉（排障 / 抓包看明文）。
 - **HTTP/1.1 keep-alive**：默认连接复用；客户端可发 `Connection: close` 显式关闭。多请求场景（如详情页并行取数）较无 keep-alive 提速约 10×。
 
 ### 圈间对比轻量接口 `/compare`
-`GET /api/v1/sessions/<文件名>/compare?ref_lap=N&cmp_lap=M`（可加 `&race_line=0`）返回 `compare_session` 同款结构，**不含**占 73% 体积的 `race_line`（行车轨迹卡会自己另行取 `/raceline`）。详情页切参考圈 / 对比圈时只取这一份并重画依赖它的三块，不刷新整页（整页重来约 196KB / 720ms，XHR 约 8KB / 590ms），且不闪屏。
+
+`GET /api/v1/sessions/<文件名>/compare?ref_lap=N&cmp_lap=M` 返回可选完整圈 `lap_summary`、`ref_lap`、`cur_lap`、速度极值和按距离对齐的 `time_diff`。传 `race_line=0` 可省略 `race_line`。
+
+`time_diff.step` 与 `grid` 以米计。`diff_ms` 是对比圈减参考圈的驾驶时间差，正值表示较慢。`ref_t_rel_ms` 为参考圈的驾驶相对毫秒。任一圈无法比较时，`reliable=false`，`reason` 给出原因，保留 `step`，`grid`、`diff_ms`、`ref_t_rel_ms` 同时为空。原始速度轨迹和录像时间仍可单独读取。
 
 ### 存储归档（无损）
-- 老场次自动 gzip 压缩为 `<名>.jsonl.gz`（体积约 1/8~1/10，**无损、字节可还原**），后台静默进行，不阻塞列表页；正在录制（文件近 20s 内有写入）的活场不归档。
+- 仅对有关闭记录且快照匹配的场次执行后台 gzip 压缩。完整解压校验字节数、摘要和 CRC，通过且体积更小时才发布 `<名>.jsonl.gz`。长暂停和状态文件过期均不会解除录制保护。
 - `GET /api/v1/sessions` 每条带 `archived: bool` 字段标明是否已压缩。
 - 自动归档保留期：`POST /api/v1/settings/archive-after {"value": 30}`（天，0=不自动归档，上限 3650）。
-- 访问归档场次无需改 URL：`/session`、`/api/v1/sessions/<名>`、`/series`、`/csv` 等都会用 `resolve_session` 自动兜底成 `.jsonl.gz`；`/download` 与 CSV 导出会自动带 `.gz` 后缀。
+- 访问已归档的场次可沿用原 `.jsonl` 书签。`/download` 传输实际的 `.jsonl.gz` 文件，CSV 导出仍是带 UTF-8 BOM 的 `.csv`。
 - 收藏 / 自定义名 / 赛道库映射都以**未压缩基名** `X.jsonl` 为键，归档只换后缀不丢标注。
 """
 
@@ -4802,29 +4986,45 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # 声称更大的直接关连接，别被逼着读一个 1GB 的 body。
     _MAX_DRAIN_BYTES = 64 * 1024
 
-    def _read_json_body(self) -> dict:
-        """读并解析 JSON 请求体（解析失败一律当空对象，调用方按缺字段处理）。
+    def _read_json_body(self, *, strict: bool = False) -> dict:
+        """变更文件时拒绝损坏的请求体，不能把截断的版本清单当作无条件清空。
 
         🔴 凡是读 body 都必须走这里（而不是直接 `self.rfile.read`），
            因为它会把 `_body_consumed` 置位，`_send_body` 才知道无需再排空。
         """
         self._body_consumed = True
         try:
+            if strict and (self.headers.get("Transfer-Encoding")
+                           or len(self.headers.get_all("Content-Length", [])) > 1):
+                raise ValueError
             n = int(self.headers.get("Content-Length") or 0)
-        except (TypeError, ValueError):
-            return {}
-        if n <= 0:
-            return {}
-        try:
+            if n == 0:
+                return {}
+            if n < 0:
+                raise ValueError
             raw = self.rfile.read(n)
-        except Exception:
+            if len(raw) != n:
+                raise ValueError
+            obj = json.loads(raw)
+            if not isinstance(obj, dict):
+                raise ValueError
+            return obj
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             self.close_connection = True
+            if strict:
+                raise storage.StorageError("invalid_body", "请提供完整的 JSON 对象", 400) from exc
             return {}
-        try:
-            obj = json.loads(raw or b"{}")
-        except Exception:
-            return {}
-        return obj if isinstance(obj, dict) else {}
+
+    def _read_revision(self, hist: Path, path: Path) -> str:
+        """等待请求体前固定场次身份，旧客户端未提供版本也不能操作后来恢复的文件。"""
+        captured = storage.verified_state(hist, path).revision
+        body = self._read_json_body(strict=True)
+        expected = body.get("revision", captured)
+        if not isinstance(expected, str) or not expected:
+            raise storage.StorageError("invalid_body", "revision 需要非空字符串", 400)
+        if expected != captured:
+            raise storage.StorageError("changed", "场次已变化，请刷新后再试")
+        return captured
 
     def _ensure_body_drained(self) -> None:
         """响应发出前的最后一道闸：请求体没读过就排空（或关连接）。"""
@@ -5079,6 +5279,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         #    客户端会收到空响应（HTTP 000），且看不出任何错误信息。
         try:
             return self._do_post_impl()
+        except storage.StorageError as e:
+            self._send_json({"ok": False, "error": str(e), "reason": e.code},
+                            e.status, cors=False)
         except Exception as e:
             try:
                 self._send_json({"error": "internal error",
@@ -5162,7 +5365,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         ])
 
     def _do_post_impl(self) -> None:
-        parsed = urlparse(self.path)
+        parsed = urlsplit(self.path)
+        if parsed.path == "/api/v1/settings/auto-trash":
+            hist = Path(self.server.history_dir).resolve()
+            enabled = self._read_json_body().get("value")
+            if type(enabled) is not bool:
+                self._send_json({"error": "value 必须为布尔值"}, 400, cors=False)
+                return
+            storage.update_settings(hist, {"auto_trash_enabled": enabled})
+            self._send_json({"ok": True, "auto_trash_enabled": enabled}, cors=False)
+            return
+
         # —— 全局设置：POST /api/v1/settings/trash-retention {"value": 天数} ——
         if parsed.path == "/api/v1/settings/trash-retention":
             hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
@@ -5179,9 +5392,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not (0 <= v <= 3650):
                 self._send_json({"error": "天数需在 0~3650 之间"}, 400, cors=False)
                 return
-            s = load_settings(hist)
-            s["trash_retention_days"] = v
-            save_settings(hist, s)
+            storage.update_settings(hist, {"trash_retention_days": v})
             self._send_json({"ok": True, "trash_retention_days": v,
                              "hint": "已生效，下次清理（每小时检查一次）按新保留期执行"},
                             cors=False)
@@ -5228,15 +5439,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "事件检测器未加载，无法校验阈值名"},
                                 500, cors=False)
                 return
-            s0 = load_settings(hist)
-            cur = dict(s0.get("event_thresholds") or {})
+            changes = {}
             bad = []
             for k, v in vals.items():
                 if k not in defaults:
                     bad.append(f"{k}（不认识的阈值名）")
                     continue
                 if v is None:                 # null = 恢复默认
-                    cur.pop(k, None)
+                    changes[k] = None
                     continue
                 try:
                     fv = float(v)
@@ -5246,13 +5456,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if fv != fv or abs(fv) > 1e6:
                     bad.append(f"{k}（数值不合理）")
                     continue
-                cur[k] = fv
+                changes[k] = fv
             if bad:
                 self._send_json({"error": "以下阈值无效：" + "、".join(bad)},
                                 400, cors=False)
                 return
-            s0["event_thresholds"] = cur
-            save_settings(hist, s0)
+            cur = _edit_thresholds(hist, changes)
             self._send_json({
                 "ok": True,
                 "event_thresholds": event_thresholds(hist),
@@ -5277,9 +5486,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             if not (0 <= v <= 3650):
                 self._send_json({"error": "天数需在 0~3650 之间"}, 400, cors=False)
                 return
-            s = load_settings(hist)
-            s["archive_after_days"] = v
-            save_settings(hist, s)
+            storage.update_settings(hist, {"archive_after_days": v})
             self._send_json({"ok": True, "archive_after_days": v,
                              "hint": "已生效；归档是无损压缩（.jsonl → .jsonl.gz）"},
                             cors=False)
@@ -5292,9 +5499,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             v = str(body.get("value") or "").strip()[:120]
             if not v:
                 v = DEFAULT_NAME_TEMPLATE      # 存空 = 回到默认模板
-            s = load_settings(hist)
-            s["session_name_template"] = v
-            save_settings(hist, s)
+            storage.update_settings(hist, {"session_name_template": v})
             self._send_json({"ok": True, "session_name_template": v,
                              "hint": "已保存，列表页刷新后生效"}, cors=False)
             return
@@ -5303,89 +5508,78 @@ class DashboardHandler(BaseHTTPRequestHandler):
         tseg = parsed.path.split("/")
         if len(tseg) >= 4 and tseg[1:4] == ["api", "v1", "trash"]:
             hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-            trash = hist / "_trash"
             if len(tseg) == 5 and tseg[4] == "purge":
-                if not trash.is_dir():
-                    self._send_json({"ok": True, "purged": 0}, cors=False)
-                    return
-                cnt = 0
-                for tf in list(trash.glob("*.jsonl")) + list(trash.glob("*.jsonl.gz")):
+                # 旧客户端可能只发送空对象。以请求开始时的清单为上限，
+                # 等待请求体期间不持锁，提交时再由存储层逐项核验。
+                plans = []
+                files = _trash_files(hist)
+                for tf in files:
                     try:
-                        tf.unlink()
-                        cnt += 1
+                        plans.append(storage.plan_change(hist, tf, "purge"))
                     except OSError:
                         continue
-                self._send_json({"ok": True, "purged": cnt,
-                                 "hint": f"已彻底删除 {cnt} 个文件"}, cors=False)
+                body = self._read_json_body(strict=True)
+                revisions = body.get("revisions")
+                if body and not isinstance(revisions, dict):
+                    self._send_json({"error": "revisions 格式错误"}, 400, cors=False)
+                    return
+                cnt = 0
+                for change in plans:
+                    if (revisions is not None
+                            and revisions.get(change.state.actual_name) != change.state.revision):
+                        continue
+                    try:
+                        storage.commit_change(change)
+                        _invalidate_session(hist, change.state.canonical)
+                        cnt += 1
+                    except OSError as exc:
+                        storage.LOG.warning("跳过清空 %s: %s", change.state.actual_name, exc)
+                self._send_json({"ok": True, "purged": cnt, "skipped": len(files) - cnt,
+                                 "hint": f"已彻底删除 {cnt} 个，跳过 {len(files)-cnt} 个"},
+                                cors=False)
                 return
-            if len(tseg) != 6 or not tseg[5]:
+            if len(tseg) != 6 or tseg[5] not in ("restore", "delete"):
                 self._send_json({"error": "not found"}, 404, cors=False)
                 return
-            name, action = Path(tseg[4]).name, tseg[5]
-            target = (trash / name).resolve()
-            target = resolve_session(target)   # 归档后被删进回收站的是 .gz
-            if (not str(target).startswith(str(trash)) or not target.exists()
-                    or not is_session_file(target)):
-                self._send_json({"error": "回收站里没有这个文件", "file": name},
-                                404, cors=False)
-                return
-            if action == "restore":
-                dest = hist / name
-                if dest.exists():
-                    self._send_json({"error": "同名场次已存在，无法恢复"},
-                                    409, cors=False)
-                    return
-                target.rename(dest)
-                self._send_json({"ok": True, "hint": "已恢复到场次列表"}, cors=False)
-            elif action == "delete":
-                target.unlink()
-                self._send_json({"ok": True, "hint": "已彻底删除"}, cors=False)
-            else:
-                self._send_json({"error": "unknown action"}, 404, cors=False)
+            target = _mutation_target(hist / "_trash", _session_segment(tseg[4]))
+            action = "restore" if tseg[5] == "restore" else "purge"
+            new = _change_session(hist, target, action, self._read_revision(hist, target))
+            self._send_json({"ok": True, "file": target.name,
+                             "revision": new.revision if new else None,
+                             "hint": "已恢复到场次列表" if new else "已彻底删除"}, cors=False)
             return
 
         seg = parsed.path.split("/")
-        # /api/v1/tracks/<id>/rename —— 赛道改名（同赛道所有场次一起生效）
+        # 赛道级变更。标注会对同赛道的所有场次生效。
         if (len(seg) == 6 and seg[1:4] == ["api", "v1", "tracks"]
-                and seg[5] == "rename"):
-            hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-            body = self._read_json_body()
+                and seg[5] in ("rename", "confirm", "restore", "delete")):
+            hist = Path(self.server.history_dir).resolve()
             try:
                 tid = int(seg[4])
             except ValueError:
                 self._send_json({"error": "track id 非法"}, 400, cors=False)
                 return
-            new = str(body.get("value") or "").strip()[:60]
-            if not new:
-                self._send_json({"error": "名称不能为空"}, 400, cors=False)
+            new = None
+            if seg[5] == "rename":
+                new = str(self._read_json_body().get("value") or "").strip()[:60]
+                if not new:
+                    self._send_json({"error": "名称不能为空"}, 400, cors=False)
+                    return
+            try:
+                result = _edit_track(hist, tid, seg[5], new)
+            except storage.StorageError as exc:
+                self._send_json({"error": str(exc), "id": tid, "reason": exc.code},
+                                exc.status, cors=False)
                 return
-            lib = load_tracks(hist)
-            tr = next((t for t in lib["tracks"] if t["id"] == tid), None)
-            if not tr:
-                self._send_json({"error": "track not found", "id": tid},
-                                404, cors=False)
-                return
-            tr["name"] = new
-            tr["verified"] = True
-            tr["auto_named"] = False
-            tr.pop("course_candidates", None)
-            save_tracks(hist, lib)
-            self._send_json({"ok": True, "id": tid, "name": new,
-                             "hint": "已保存，同赛道所有场次一起生效"},
-                            cors=False)
+            self._send_json(result, cors=False)
             return
 
-        # /api/v1/tracks/register —— 一键标注：把某场次标注为指定赛道名，
-        #   一次性完成「算指纹 → 挂靠/新建赛道 → 写名」并落库。
-        #   body {"file": "<场次文件名>", "name": "<真实赛道名>"}。
-        #   同赛道（指纹在 _TRACK_MATCH_TOL 内）的所有场次一起生效。
-        #   🔴 这是「补齐赛道库」的主入口：用户每跑一圈，标注一次即可，
-        #      之后该赛道任何场次（含历史）都自动显示这个名字。
+        # 一键标注在同一次提交中挂靠或新建赛道，并写入用户确认的名称。
         if (len(seg) == 5 and seg[1:4] == ["api", "v1", "tracks"]
                 and seg[4] == "register"):
             hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
             body = self._read_json_body()
-            fname = str(body.get("file") or "").strip()
+            fname = str(body.get("file") or "")
             new = str(body.get("name") or "").strip()[:60]
             if not fname or not new:
                 self._send_json({"error": "file 与 name 都不能为空"}, 400,
@@ -5396,182 +5590,65 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "session not found", "file": fname},
                                 404, cors=False)
                 return
-            info = session_track(target)
+            info = session_track(target, manual_name=new)
             if "error" in info:
                 self._send_json({"error": "无法识别该场次赛道（可能无有效圈）",
                                  "detail": info.get("error")}, 422, cors=False)
                 return
             tid = info["track_id"]
-            lib = load_tracks(hist)
-            tr = next((t for t in lib["tracks"] if t["id"] == tid), None)
-            if not tr:
-                self._send_json({"error": "track not found", "id": tid},
-                                404, cors=False)
-                return
-            tr["name"] = new
-            tr["verified"] = True
-            # 🔴 用户已确认名字：清掉「按圈长猜」的标记与候选，避免 UI 再提示待确认
-            tr["auto_named"] = False
-            tr.pop("course_candidates", None)
-            save_tracks(hist, lib)
             self._send_json({"ok": True, "track_id": tid, "name": new,
                              "matched": bool(info.get("matched")),
                              "hint": "已写入赛道库，同赛道所有场次一起生效"},
                             cors=False)
             return
 
-        # /api/v1/tracks/<id>/confirm —— 用户确认某赛道名正确：清掉「自动识别」
-        #   标记，UI 不再提示待确认。这是用户「记录」赛道的一步（名字不变）。
-        if (len(seg) == 6 and seg[1:4] == ["api", "v1", "tracks"]
-                and seg[5] == "confirm"):
-            hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-            try:
-                tid = int(seg[4])
-            except ValueError:
-                self._send_json({"error": "track id 非法"}, 400, cors=False)
-                return
-            lib = load_tracks(hist)
-            tr = next((t for t in lib["tracks"] if t["id"] == tid), None)
-            if not tr:
-                self._send_json({"error": "track not found", "id": tid},
-                                404, cors=False)
-                return
-            tr["verified"] = True
-            tr["auto_named"] = False
-            save_tracks(hist, lib)
-            self._send_json({"ok": True, "id": tid, "verified": True},
-                            cors=False)
-            return
-
-        # /api/v1/tracks/<id>/restore —— 把「已归档」的赛道恢复（去掉归档标记）。
-        #   语义与场次回收站的「恢复到历史」一致：可恢复。
-        if (len(seg) == 6 and seg[1:4] == ["api", "v1", "tracks"]
-                and seg[5] == "restore"):
-            hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-            try:
-                tid = int(seg[4])
-            except ValueError:
-                self._send_json({"error": "track id 非法"}, 400, cors=False)
-                return
-            lib = load_tracks(hist)
-            tr = next((t for t in lib["tracks"] if t["id"] == tid), None)
-            if not tr:
-                self._send_json({"error": "track not found", "id": tid},
-                                404, cors=False)
-                return
-            tr.pop("archived", None)
-            tr.pop("archived_at", None)
-            tr.pop("archived_reason", None)
-            save_tracks(hist, lib)
-            self._send_json({"ok": True, "id": tid, "archived": False},
-                            cors=False)
-            return
-
-        # /api/v1/tracks/<id>/delete —— 从赛道库里**彻底删除**一条赛道
-        #   （不可恢复）。只允许删「一场都没挂」的赛道（通常就是已归档的空壳），
-        #   否则会凭空抹掉历史场次指向的赛道 → 有场次时返回 409。
-        if (len(seg) == 6 and seg[1:4] == ["api", "v1", "tracks"]
-                and seg[5] == "delete"):
-            hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-            try:
-                tid = int(seg[4])
-            except ValueError:
-                self._send_json({"error": "track id 非法"}, 400, cors=False)
-                return
-            lib = load_tracks(hist)
-            tr = next((t for t in lib["tracks"] if t["id"] == tid), None)
-            if not tr:
-                self._send_json({"error": "track not found", "id": tid},
-                                404, cors=False)
-                return
-            used = any(s.get("track_id") == tid
-                       for s in lib["sessions"].values())
-            if used:
-                self._send_json({"error": "该赛道还挂着场次，不能删除",
-                                 "id": tid}, 409, cors=False)
-                return
-            lib["tracks"] = [t for t in lib["tracks"] if t["id"] != tid]
-            save_tracks(hist, lib)
-            self._send_json({"ok": True, "id": tid, "deleted": True},
-                            cors=False)
-            return
-
-        # —— 录像 ↔ 遥测 锚点：POST /api/v1/sessions/<name>/video ——
-        # 绑定 / 改偏移 / 自动探测 / 解绑，全走这一个端点（POST + body），
-        # 不额外开 DELETE —— 免得 CORS 预检还要放行新方法。
-        vseg = parsed.path.split("/")
-        if (len(vseg) == 6 and vseg[1:4] == ["api", "v1", "sessions"]
-                and vseg[5] == "video"):
-            return self._handle_video_bind(vseg[4])
-
         # /api/v1/sessions/<name>/<action>
         if (len(seg) != 6 or seg[1:4] != ["api", "v1", "sessions"]
                 or not seg[5]):
             self._send_json({"error": "not found"}, 404, cors=False)
             return
-        name, action = Path(seg[4]).name, seg[5]
-        body = self._read_json_body()
-
+        action = seg[5]
         hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-        target = _safe_session(hist, name)   # 边界判断见 _safe_session
-        if target is None:
-            self._send_json({"error": "session not found", "file": name},
-                            404, cors=False)
+        name = _session_segment(seg[4])
+        target = _mutation_target(hist, name)
+        if action in ("archive", "delete"):
+            revision = self._read_revision(hist, target)
+            if action == "archive" and target.name.endswith(".gz"):
+                existing = storage.verified_state(hist, target, revision)
+                self._send_json({"ok": True, "action": action, "file": name,
+                                 "already": True, "revision": existing.revision,
+                                 "hint": "这一场已经归档过了"}, cors=False)
+                return
+            new = _change_session(hist, target, "trash" if action == "delete" else action,
+                                  revision)
+            result = {"ok": True, "action": action, "file": name, "revision": new.revision}
+            if action == "delete":
+                result.update(deleted=name, hint="文件已移入回收站")
+            else:
+                result["hint"] = "已压缩为 .jsonl.gz"
+            self._send_json(result, cors=False)
             return
 
-        meta = load_session_meta(hist)
-        # 🔴 键一律用**未压缩**的那个名字（X.jsonl）：归档只换后缀，收藏和
-        #    自定义名不能因为归档就消失。老数据的键本来就是这个，兼容。
-        canon = session_stem(name) + ".jsonl"
-        entry = meta.setdefault(canon, {})
-
+        version = _annotation_version(target)
+        body = self._read_json_body()
+        if action == "video":
+            return self._handle_video_bind(target, version, body)
         if action == "rename":
             new = str(body.get("value") or "").strip()[:60]
             if not new:
                 self._send_json({"error": "名称不能为空"}, 400, cors=False)
                 return
-            entry["custom_name"] = new
+            _edit_session_meta(target, "custom_name", new, version=version)
         elif action == "favorite":
-            entry["favorite"] = bool(body.get("value"))
-        elif action == "archive":
-            # 手动归档：就地压成 .jsonl.gz（无损）。压一场 250MB 要几秒，
-            # 所以这里不做后台线程——用户点了就是想要它现在发生。
-            if target.name.endswith(".gz"):
-                self._send_json({"ok": True, "action": action, "file": name,
-                                 "already": True, "hint": "这一场已经归档过了"},
-                                cors=False)
-                return
-            if _recording_active(hist) and \
-                    (time.time() - target.stat().st_mtime) < 20.0:
-                self._send_json({"error": "这一场正在录制，结束后再归档"},
-                                400, cors=False)
-                return
-            ok = archive_session(target)
-            self._send_json({"ok": ok, "action": action, "file": name,
-                             "hint": "已压缩为 .jsonl.gz" if ok
-                                     else "归档失败（见服务端日志）"}, cors=False)
-            return
-        elif action == "delete":
-            trash = hist / "_trash"
-            trash.mkdir(exist_ok=True)
-            # 🔴 用 target.name 而不是 name：归档后的真名带 .gz
-            target.rename(trash / target.name)      # 移入回收目录，可找回
-            meta.pop(canon, None)
-            meta.pop(name, None)
-            save_session_meta(hist, meta)
-            self._send_json({"ok": True, "deleted": name,
-                             "hint": "文件已移入 data/_trash/，可人工找回"},
-                            cors=False)
-            return
+            _edit_session_meta(target, "favorite", bool(body.get("value")), version=version)
         else:
             self._send_json({"error": "unknown action", "action": action},
                             400, cors=False)
             return
 
-        save_session_meta(hist, meta)
         self._send_json({"ok": True, "action": action, "file": name}, cors=False)
 
-    def _handle_video_bind(self, name: str) -> None:
+    def _handle_video_bind(self, target: Path, version: tuple, body: dict) -> None:
         """录像锚点的写入端。
 
         body 任选一种给法（都行，多了以 offset_s 为准）：
@@ -5582,22 +5659,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
           {"file": "...", "probe": true}           让服务端 stat/ffprobe 这个路径
           {"clear": true}                          解绑
         """
-        hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-        target = _safe_session(hist, name)
-        if target is None:
-            self._send_json({"error": "session not found", "file": name},
-                            404, cors=False)
-            return
-        body = self._read_json_body()
-
-        canon = session_stem(name) + ".jsonl"
-        meta = load_session_meta(hist)
-
+        hist = target.parent
         if body.get("clear"):
-            ent = meta.get(canon)
-            if ent:
-                ent.pop("video", None)
-                save_session_meta(hist, meta)
+            _edit_session_meta(target, "video", None, version=version)
             self._send_json({"ok": True, "bound": False,
                              "hint": "已解绑录像"}, cors=False)
             return
@@ -5664,14 +5728,13 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 return
             off = vs - start
 
-        entry = meta.setdefault(canon, {})
-        entry["video"] = {
+        video = {
             "file": vfile,
             "offset_s": round(float(off), 3),
             "source": src,
             "bound_at": round(time.time(), 3),
         }
-        save_session_meta(hist, meta)
+        _edit_session_meta(target, "video", video, version=version)
         info = video_session_info(hist, target)
         if body.get("_warn"):
             info["warning"] = body["_warn"]
@@ -5712,6 +5775,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     # -- 路由 -------------------------------------------------------------
 
+    def _send_download(self, hist: Path, name: str) -> None:
+        """同一打开句柄决定长度与内容。追加不越界，截断只断开当前连接。"""
+        self._ensure_body_drained()
+        stream, filename, remaining = _open_download(hist, name)
+        started = False
+        try:
+            with stream:
+                disposition = _attachment(filename)
+                mime = "application/gzip" if filename.endswith(".gz") else "application/octet-stream"
+                started = True
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Disposition", disposition)
+                self.send_header("Content-Length", str(remaining))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                if getattr(self, "close_connection", False):
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                while remaining:
+                    chunk = stream.read(min(1 << 20, remaining))
+                    if not chunk or self.wfile.write(chunk) != len(chunk):
+                        self.close_connection = True
+                        return
+                    remaining -= len(chunk)
+        except Exception:
+            if not started:
+                raise
+            # 已经开始发送，不能在附件末尾再拼接错误响应。
+            self.close_connection = True
+
     def do_GET(self) -> None:
         # Host 校验对读也做：DNS rebinding 的目的正是"用恶意域名读内网数据"，
         # 只在写接口拦是拦不住的。放行规则见 _host_allowed()。
@@ -5722,11 +5815,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if self.path.startswith(_COACH_PREFIX):
             return self._coach_gateway()
-        parsed = urlparse(self.path)
+        parsed = urlsplit(self.path)
         path = parsed.path
-        query = parse_qs(parsed.query)
-
         try:
+            if _INVALID_ESCAPE.search(parsed.query):
+                raise storage.StorageError("invalid_query", "查询参数转义错误", 404)
+            try:
+                query = parse_qs(parsed.query, errors="strict")
+            except UnicodeDecodeError as exc:
+                raise storage.StorageError("invalid_query", "查询参数编码错误", 404) from exc
             if path == "/":
                 self._send_html(PAGE)
 
@@ -5752,7 +5849,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 if query.get("full", [""])[0].lower() in ("1", "true", "yes", "on"):
                     since = None
                 self._send_json(HUB.snapshot(max_frames=max(10, min(n, 600)),
-                                             since=since))
+                                             since=since,
+                                             since_session=query.get("since_session", [None])[0]))
 
             elif path == "/api/stats":
                 self._send_json(HUB.stats())
@@ -5792,6 +5890,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_html("<h1>缺少 file 参数</h1>", 400)
                     return
                 hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
+                storage.canonical(name)
                 self._send_html(build_trash_view_page(hist, name))
 
             elif path == "/session":
@@ -5801,9 +5900,6 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     self._send_html("<h1>缺少 file 参数</h1>", 400)
                     return
                 hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-                # 🔴 边界判断统一走 _safe_session（relative_to）：
-                #    原来的 `startswith(str(hist))` 挡不住兄弟目录
-                #    （data vs data_evil），详见该函数 docstring。
                 target = _safe_session(hist, name)
                 if target is None:
                     self._send_html("<h1>文件不存在或非法路径</h1>", 404)
@@ -5887,8 +5983,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 self._send_json({
                     "meta": {"api_version": 1, "server_time": time.time()},
                     "connected": snap.get("connected", False),
-                    "completed_laps": lts[-1][0] if lts else 0,
-                    "best_lap_ms": min((ms for _, ms in lts), default=None),
+                    "completed_laps": _completed_laps(snap),
+                    "lap_numbers": snap.get("lap_numbers", []),
+                    "best_lap_ms": (snap.get("session_best_lap_ms")
+                                    or min((ms for _, ms in lts), default=None)),
                     "lap_times": lts,
                 }, cors=True)
 
@@ -5969,38 +6067,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                                  **gt7analysis.tyre_reference()}, cors=True)
 
             elif path.startswith("/api/v1/sessions/") and path.endswith("/download"):
-                # /api/v1/sessions/<名>/download —— 流式下发原始 jsonl
                 seg = path.split("/")
-                name = Path(seg[4]).name if len(seg) == 6 else ""
-                hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-                # 边界判断统一走 _safe_session（relative_to）
-                target = _safe_session(hist, name)
-                if target is None:
-                    self._send_json({"error": "session not found", "file": name},
-                                    404, cors=True)
-                    return
-                self.send_response(200)
-                # 🔴 归档后下载到的是 .jsonl.gz：文件名和 MIME 都得说实话，
-                #    否则用户拿到一个叫 .jsonl 的 gzip 文件（打不开且不知道为什么）。
-                gzed = target.name.endswith(".gz")
-                self.send_header(
-                    "Content-Type",
-                    "application/gzip" if gzed else "application/octet-stream")
-                self.send_header("Content-Disposition",
-                                 f'attachment; filename="{target.name}"')
-                # 🔴 HTTP/1.1 + keep-alive：原始 jsonl 有几百 MB，不能读进内存
-                #    再压，所以这条**不 gzip**，但 Content-Length 必须是真实
-                #    字节数（否则客户端不知道下载何时结束）。
-                self.send_header("Content-Length", str(target.stat().st_size))
-                self.send_header("Access-Control-Allow-Origin", "*")
-                self.end_headers()
-                with open(target, "rb") as f:
-                    while True:
-                        chunk = f.read(1 << 20)
-                        if not chunk:
-                            break
-                        self.wfile.write(chunk)
-                return
+                name = _session_segment(seg[4] if len(seg) == 6 else "")
+                self._send_download(Path(self.server.history_dir).resolve(), name)
 
             elif path.startswith("/api/v1/sessions/") and (
                     path.endswith("/series") or path.endswith("/frames")
@@ -6022,9 +6091,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 # 🔴 必须排在下面那条「通用 /api/v1/sessions/<名>」之前，
                 #    否则会被当成场次名吞掉。
                 seg = path.split("/")
-                name = Path(seg[4]).name if len(seg) == 6 else ""
+                name = _session_segment(seg[4] if len(seg) == 6 else "")
                 hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-                # 边界判断统一走 _safe_session（relative_to）
                 target = _safe_session(hist, name)
                 if target is None:
                     self._send_json({"error": "session not found", "file": name},
@@ -6160,8 +6228,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
                     # 五花八门，有的直接存成 .gz）。
                     self._send_body(b"\xef\xbb\xbf" + body,
                                     "text/csv; charset=utf-8", 200, cors=True,
-                                    extra=[("Content-Disposition",
-                                            f'attachment; filename="{fn}"')],
+                                    extra=[("Content-Disposition", _attachment(fn))],
                                     attach=True)
                 elif path.endswith("/frames"):
                     try:
@@ -6204,9 +6271,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
             elif path.startswith("/api/v1/sessions/"):
                 # /api/v1/sessions/<文件名> —— 防目录穿越：只取文件名部分
-                name = Path(path.rsplit("/", 1)[-1]).name
+                seg = path.split("/")
+                name = _session_segment(seg[4] if len(seg) == 5 else "")
                 hist = Path(self.server.history_dir).resolve()  # type: ignore[attr-defined]
-                # 边界判断统一走 _safe_session（relative_to）
                 target = _safe_session(hist, name)
                 if target is None:
                     self._send_json({"error": "session not found", "name": name},
@@ -6219,9 +6286,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             elif path == "/api/v1/settings":
                 hist = Path(self.server.history_dir)  # type: ignore[attr-defined]
                 s = load_settings(hist)
-                trash = hist / "_trash"
-                tfiles = ((list(trash.glob("*.jsonl")) + list(trash.glob("*.jsonl.gz")))
-                          if trash.is_dir() else [])
+                tfiles = _trash_files(hist)
                 tsize = 0
                 try:
                     tsize = sum(f.stat().st_size for f in tfiles)
@@ -6231,19 +6296,28 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 for tf in sorted(tfiles, key=lambda x: x.name, reverse=True):
                     try:
                         st = tf.stat()
-                        tb = _best_lap_of(tf)
+                        scan = _session_scan(tf)
+                        state = storage.inspect_session(hist, tf)
+                        known = state is not None and storage.valid_deletion(state, time.time())
                         trash_items.append({
+                            "storage_state": _storage_phase(state),
+                            "revision": state.revision if state else None,
+                            "trashed_at": state.trashed_at if known else None,
+                            "time_source": state.time_source if known else None,
+                            "read_error": None if scan.complete else scan.status,
                             "name": tf.name,
                             "size_kb": round(st.st_size / 1024, 1),
                             "modified": datetime.fromtimestamp(
                                 st.st_mtime).strftime("%Y-%m-%d %H:%M"),
-                            "anomalous": _is_anomalous(tb),
+                            "anomalous": scan.status == "no_complete_lap",
                         })
                     except OSError:
                         continue
                 self._send_json({
                     "meta": {"api_version": 1},
                     "trash_retention_days": s.get("trash_retention_days", 30),
+                    "archive_after_days": s.get("archive_after_days", 1),
+                    "auto_trash_enabled": s.get("auto_trash_enabled") is True,
                     "trash_files": len(tfiles),
                     "trash_size_mb": round(tsize / 1048576, 1),
                     "trash": trash_items,
@@ -6272,9 +6346,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json({"error": "not found"}, 404)
 
-        except BrokenPipeError:
-            # 浏览器刷新页面时会断连接，忽略
-            pass
+        except (ConnectionError, TimeoutError):
+            self.close_connection = True
+        except storage.StorageError as exc:
+            self._send_json({"error": str(exc), "reason": exc.code}, exc.status,
+                            cors=path.startswith("/api/v1/"))
         except Exception as e:
             self._send_json({"error": str(e)}, 500)
 
@@ -6804,11 +6880,11 @@ document.addEventListener('click', function (e) {
   var a = e.target.closest('a[href^="/session"]');
   if (a) showLoad('正在解析场次数据…');
 });
-function sessPost(file, action, value) {
+function sessPost(file, action, value, revision) {
   fetch('/api/v1/sessions/' + encodeURIComponent(file) + '/' + action, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({value: value})
+    body: JSON.stringify({value: value, revision: revision})
   }).then(function (r) { return r.json(); }).then(function (d) {
     if (d.ok) location.reload(); else alert(d.error || '操作失败');
   }).catch(function (e) { alert('请求失败：' + e); });
@@ -6828,12 +6904,25 @@ function esc(s) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+var trashRevisions = Object.create(null);
+function setAutoTrash(enabled) {
+  fetch('/api/v1/settings/auto-trash', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({value: enabled})
+  }).then(function(r) { return r.json(); }).then(function(d) {
+    if (!d.ok) throw new Error(d.error || '保存失败');
+    location.reload();
+  }).catch(function(err) { alert(err.message); loadTrashSettings(); });
+}
 function loadTrashSettings() {
   fetch('/api/v1/settings').then(r => r.json()).then(function (d) {
     document.getElementById('trashInfo').textContent =
       '回收站现有 ' + d.trash_files + ' 个文件（' + d.trash_size_mb + ' MB）'
       + ' · 当前保留 ' + d.trash_retention_days + ' 天';
     document.getElementById('retDays').value = d.trash_retention_days;
+    document.getElementById('autoTrash').checked = d.auto_trash_enabled === true;
+    document.getElementById('autoTrash').disabled = false;
+    trashRevisions = Object.create(null);
     var nameTpl = document.getElementById('nameTpl');
     if (nameTpl) nameTpl.value = d.session_name_template || '{车型} {时间} {最快圈}';
     // —— 回收站清单：恢复 / 彻底删除 ——
@@ -6855,14 +6944,20 @@ function loadTrashSettings() {
         //    原来只把 " 换成 &quot;，文本节点里的 <img onerror> 会直接执行。
         var nm = esc(t.name);
         var anom = t.anomalous ? '1' : '0';
-        var badge = t.anomalous ? ' <span class="anom-badge" title="异常场次：没有完成圈，或唯一圈不足 20 秒（菜单 / 停车场 / 刚点火的残片），会被自动归档到回收站">异常</span>' : '';
-        return '<tr data-anom="' + anom + '"><td style="font-size:12px;font-family:var(--mono)">' + esc(t.name) + badge +
-          '</td><td class="num">' + t.size_kb + ' KB</td><td class="num">' + t.modified +
-          '</td><td class="num">' +
-          '<a class="sbtn" href="/trash-view?file=' + encodeURIComponent(t.name) + '">查看</a>' +
+        var badge = t.anomalous ? ' <span class="anom-badge">异常</span>' : '';
+        if (t.read_error) badge += ' <span class="anom-badge">读取不完整</span>';
+        var known = t.storage_state === 'TRASHED' && t.revision;
+        if (known) trashRevisions[t.name] = t.revision;
+        var when = t.trashed_at == null ? '未知，暂停自动清理' :
+          new Date(t.trashed_at * 1000).toLocaleString() + (t.time_source === 'migration' ? '（迁移起算）' : '');
+        var ops = known ?
           '<button class="sbtn" data-trash="' + nm + '" data-act="restore">↩ 恢复</button>' +
-          '<button class="sbtn" data-trash="' + nm + '" data-act="delete">✕ 彻底删除</button>' +
-          '</td></tr>';
+          '<button class="sbtn" data-trash="' + nm + '" data-act="delete">✕ 彻底删除</button>' :
+          ' <span class="dim">待离线核验</span>';
+        return '<tr data-anom="' + anom + '"><td style="font-size:12px;font-family:var(--mono)">' + nm + badge +
+          '</td><td class="num">' + t.size_kb + ' KB</td><td class="num">' + esc(when) +
+          '</td><td class="num"><a class="sbtn" href="/trash-view?file=' +
+          encodeURIComponent(t.name) + '">查看</a>' + ops + '</td></tr>';
       }).join('') + '</table>';
     applyTrashFilters();
   });
@@ -6889,18 +6984,18 @@ function trashPost(name, action) {
       !confirm('彻底删除「' + name + '」？\\n（不可恢复，请确认不再需要）')) return;
   fetch('/api/v1/trash/' + encodeURIComponent(name) + '/' + action, {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: '{}'
+    body: JSON.stringify({revision: trashRevisions[name]})
   }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d.ok) loadTrashSettings(); else alert(d.error || '操作失败');
+    if (d.ok) location.reload(); else alert(d.error || '操作失败');
   }).catch(function (e) { alert('请求失败：' + e); });
 }
 function purgeTrash() {
-  if (!confirm('清空回收站？\\n（所有已删除场次将被彻底删除，不可恢复）')) return;
+  if (!confirm('清空回收站？\\n（只彻底删除已核验且版本未变的条目，不可恢复）')) return;
   fetch('/api/v1/trash/purge', {
     method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: '{}'
+    body: JSON.stringify({revisions: trashRevisions})
   }).then(function (r) { return r.json(); }).then(function (d) {
-    if (d.ok) { loadTrashSettings(); }
+    if (d.ok) { if (d.skipped) alert(d.hint); loadTrashSettings(); }
     else alert(d.error || '操作失败');
   }).catch(function (e) { alert('请求失败：' + e); });
 }
@@ -6932,9 +7027,9 @@ function applyTrashFilters() {
     tr.style.display = (!anom || tr.dataset.anom === '1') ? '' : 'none';
   });
 }
-function sessDel(file) {
+function sessDel(file, revision) {
   if (!confirm('确定删除这场数据？\\n（移入下方「回收站」，可恢复或彻底删除）')) return;
-  sessPost(file, 'delete', null);
+  sessPost(file, 'delete', null, revision);
 }
 // 历史列表「赛道」列已改为赛道名文字（2026-10-15），不再画 canvas 缩略图；
 // 赛道识别由后端 list_sessions 后台补并写入 data/tracks.json。
@@ -7026,7 +7121,7 @@ var CMP = __DATA__;
 (function () {
   if (!CMP || CMP.error || !CMP.laps_analyzed) {
     const m = document.getElementById('cmpMeta');
-    if (m) m.textContent = '圈数据不足，无法对比（至少跑完一圈的 30 帧）';
+    if (m) m.textContent = '暂无用时达到 20 秒的完整圈，无法对比';
     return;
   }
   // 🔴 「最快」标注必须按真实圈速算，不能贴在当前参考圈上——
@@ -7114,7 +7209,18 @@ var CMP = __DATA__;
   // 抽成函数：切换参考圈 / 对比圈时**只重画这一段**，不刷新整页。
   window.drawCmpDiff = function () {
   const d = CMP.time_diff, svg = document.getElementById('diffSvg');
-  if (d.grid && d.grid.length > 1) {
+  svg.replaceChildren();
+  if (!d || d.reliable === false || !d.grid || d.grid.length < 2) {
+    const hint = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    hint.setAttribute('x', '50%');
+    hint.setAttribute('y', '50%');
+    hint.setAttribute('text-anchor', 'middle');
+    hint.setAttribute('fill', 'var(--muted)');
+    hint.textContent = '无法比较 · 时间或距离数据不足';
+    svg.appendChild(hint);
+    return;
+  }
+  {
     const W = 720, H = 236;
     const L = 58, R = W - 12, T = 16, B = H - 40;   // 绘图区
     const amax = Math.max(50, ...d.diff_ms.map(v => Math.abs(v)));
@@ -7279,21 +7385,27 @@ var CMP = __DATA__;
     drawRaceLineInto(cv, cv.width, cv.height);
   };
 
+  let rlRequest = 0;
   window.rlLapChange = function (v) {
     const n = parseInt(v, 10) || 0;
     if (!n || n === rlLap) return;
+    const request = ++rlRequest;
     rlLap = n;
+    rlSegs = [];
+    cv.getContext('2d').clearRect(0, 0, cv.width, cv.height);
     // 只取这一圈的赛车线，不刷新整页 —— 走 /raceline，
     // 免得为了换个圈的轨迹把整场 200k 帧的对比分析重算一遍。
     if (typeof showLoad === 'function') showLoad('正在读取第 ' + n + ' 圈的轨迹…');
     const url = '/api/v1/sessions/' + encodeURIComponent(CMP.file || '')
       + '/raceline?lap=' + n;
     fetch(url).then(r => r.json()).then(function (d) {
+      if (request !== rlRequest) return;
       rlSegs = (d && !d.error) ? (d.segments || []) : [];
       refreshRlUI();
       drawRaceLineInto(cv, cv.width, cv.height);
       if (typeof hideLoad === 'function') hideLoad();
     }).catch(function (e) {
+      if (request !== rlRequest) return;
       renderErr('赛车线', e);
       rlSegs = [];
       refreshRlUI();
@@ -7396,6 +7508,7 @@ var CMP = __DATA__;
 
   // —— 摘要：这一圈最大的优势与劣势（一眼看出差距在哪）——
   const sum = document.getElementById('pvSummary');
+  sum.replaceChildren();
   if (rows.length) {
     const best = rows.reduce((a, p) => p.delta > a.delta ? p : a);
     const worst = rows.reduce((a, p) => p.delta < a.delta ? p : a);
@@ -7419,7 +7532,13 @@ var CMP = __DATA__;
   //    720ms / 196 KB）。实际上变的只有「哪两圈」，所以只换 CMP 并重画
   //    依赖它的三块即可（8 KB / 590ms，且不闪屏）。
   //    ⚠️ 别改回整页刷新——tests/test_compare_xhr.py 会拦。
+  let cmpRequest = 0;
   window.cmpLapChange = function () {
+    const request = ++cmpRequest;
+    for (const id of ['diffSvg', 'pvBody', 'pvSummary', 'cmpSide', 'cmpWarn']) {
+      const node = document.getElementById(id);
+      if (node) node.replaceChildren();
+    }
     const rs = document.getElementById('refLapSel');
     const cs = document.getElementById('cmpLapSel');
     const rv = rs ? rs.value : '', cvv = cs ? cs.value : '';
@@ -7435,7 +7554,8 @@ var CMP = __DATA__;
           + '&cmp_lap=' + encodeURIComponent(cvv) + '&race_line=0')
       .then(function (r) { return r.json(); })
       .then(function (d) {
-        if (!d || d.error) {
+        if (request !== cmpRequest) return;
+        if (!d || d.error || !d.laps_analyzed) {
           if (typeof hideLoad === 'function') hideLoad();
           var m = document.getElementById('cmpMeta');
           if (m) m.textContent = (d && d.error) || '读取失败';
@@ -7444,18 +7564,25 @@ var CMP = __DATA__;
         // 新这份没带 race_line（省流量），但别把已有的那份弄丢 ——
         // 万一 /raceline 那次取失败，画面上还有上一圈的线可看。
         if (!d.race_line && CMP.race_line) d.race_line = CMP.race_line;
+        // /compare 响应没有页面初始化时附加的文件名。下一次请求仍使用原书签。
+        d.file = CMP.file;
         CMP = d;
+        if (rs) rs.value = d.ref_lap;
+        if (cs) cs.value = d.cur_lap;
+        u.searchParams.set('ref_lap', d.ref_lap);
+        u.searchParams.set('cmp_lap', d.cur_lap);
         // 地址栏跟着变：刷新 / 收藏 / 分享链接还能拿到当前这两圈
         try { history.replaceState(null, '', u.toString()); } catch (e) {}
         refreshCmpLabels();
         drawCmpDiff();
         drawCmpPv();
         // 行车轨迹「默认跟随参考圈」，参考圈变了它也跟着换
-        if (window.rlLapChange) window.rlLapChange(rv);
+        if (window.rlLapChange) window.rlLapChange(d.ref_lap);
         // 走线偏差卡的参考圈也跟着走（它自己那张卡是异步取的）
-        if (window.dvSetRef) window.dvSetRef(parseInt(rv, 10) || 0);
+        if (window.dvSetRef) window.dvSetRef(d.ref_lap, d.cur_lap);
         if (typeof hideLoad === 'function') hideLoad();
       }, function () {
+        if (request !== cmpRequest) return;
         if (typeof hideLoad === 'function') hideLoad();
         var m2 = document.getElementById('cmpMeta');
         if (m2) m2.textContent = '读取失败';
@@ -7709,64 +7836,49 @@ _DEVIATION_TMPL = r"""
     drawDeviation();
   }
 
-  // 参考圈被别处（圈间对比卡的「参考圈」下拉）改了 → 用它重取。
-  // 走线偏差默认以参考圈为基准，两张卡必须同一个值，否则用户会以为
-  // 「偏差是按第 3 圈算的」而曲线其实是第 5 圈的。
-  window.dvSetRef = function (n) {
-    var v = parseInt(n, 10) || 0;
-    if (!v || (DV && v === DV.ref_lap)) return;
-    var meta = el('dvMeta');
-    if (meta) meta.textContent = '计算中…';
-    fetch(API + '/deviation?ref_lap=' + v + '&cmp_lap=' + dvLapNo)
-      .then(function (r) { return r.json(); })
-      .then(function (d) { DV = d; renderDv(); }, function (e) {
-        renderErr('走线偏差', e);
-        if (meta) meta.textContent = '读取失败';
-      });
-  };
-
-  // lap 选择：参考圈固定 = 最快圈（服务端定的），只让用户换对比圈。
-  window.dvPick = function (v) {
-    dvLapNo = parseInt(v, 10) || dvLapNo;
-    var meta = el('dvMeta');
-    if (meta) meta.textContent = '计算中…';
-    var refL = DV && DV.ref_lap;
-    fetch(API + '/deviation?ref_lap=' + refL + '&cmp_lap=' + dvLapNo)
-      .then(function (r) { return r.json(); })
-      .then(function (d) { DV = d; renderDv(); }, function (e) {
-        renderErr('走线偏差', e);
-        if (meta) meta.textContent = '读取失败';
-      });
-  };
-
-  function dvFetchFail(e) {
-    renderErr('走线偏差', e);
-    var meta = el('dvMeta'), box = el('dvStats');
-    if (meta) meta.textContent = '读取失败';
-    if (box) box.innerHTML = '<p class="dv-note">走线偏差数据请求失败（见控制台）。</p>';
-  }
-
-  // 🔴 与 _ANALYSIS_TMPL 同源：取数失败与渲染失败分开处理，
-  //    避免渲染异常被 catch 吞掉而把整卡静默隐藏。
-  fetch(API + '/deviation').then(function (r) { return r.json(); })
-    .then(function (d) {
-      DV = d; renderDv();
-      // 填充对比圈下拉：去掉参考圈本身；按圈号升序。
-      var sel = el('dvLapSel');
-      if (sel && d.ref_lap != null && d.laps_list) {
-        sel.innerHTML = '';
-        var opts = (d.laps_list || []).filter(function (x) {
-          return x !== d.ref_lap;
-        });
-        dvLapNo = d.cmp_lap;
-        for (var i = 0; i < opts.length; i++) {
-          var o = document.createElement('option');
-          o.value = opts[i]; o.textContent = '第 ' + opts[i] + ' 圈';
-          if (opts[i] === dvLapNo) o.selected = true;
-          sel.appendChild(o);
-        }
+  let dvRequest = 0, dvRef = 0;
+  function loadDeviation(ref, lap) {
+    const request = ++dvRequest;
+    dvRef = ref;
+    dvLapNo = lap;
+    DV = null;
+    drawDeviation();
+    el('dvMeta').textContent = '计算中…';
+    el('dvStats').replaceChildren();
+    el('dvPartial').replaceChildren();
+    const params = new URLSearchParams();
+    if (ref) params.set('ref_lap', ref);
+    if (lap && ref !== lap) params.set('cmp_lap', lap);
+    fetch(API + '/deviation?' + params).then(r => r.json()).then(function (d) {
+      if (request !== dvRequest) return;
+      DV = d;
+      renderDv();
+      if (!d.ref_lap || !d.laps_list) return;
+      dvRef = d.ref_lap;
+      dvLapNo = d.cmp_lap;
+      const sel = el('dvLapSel');
+      sel.replaceChildren();
+      for (const value of d.laps_list) {
+        if (value === dvRef) continue;
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = '第 ' + value + ' 圈';
+        option.selected = value === dvLapNo;
+        sel.appendChild(option);
       }
-    }, dvFetchFail);
+    }, function (e) {
+      if (request !== dvRequest) return;
+      renderErr('走线偏差', e);
+      el('dvMeta').textContent = '读取失败';
+    });
+  }
+  window.dvSetRef = function (n, other) {
+    loadDeviation(parseInt(n, 10) || 0, parseInt(other, 10) || dvLapNo);
+  };
+  window.dvPick = function (v) {
+    loadDeviation(dvRef, parseInt(v, 10) || dvLapNo);
+  };
+  loadDeviation(0, 0);
 })();
 </script>
 """
@@ -7931,7 +8043,7 @@ _ANALYSIS_TMPL = r"""
         body += '<td class="num" style="text-align:right">'
           + '<div style="' + (isBest ? 'color:var(--ok);font-weight:600'
                                      : 'color:' + col + ';opacity:.92') + '">'
-          + f3(r.sectors[j]) + '</div>'
+          + (r.sectors[j] == null ? '无法比较' : f3(r.sectors[j])) + '</div>'
           + (dl == null ? '' : '<div class="an-d" style="color:'
               + (isBest ? 'var(--ok)' : dcol(dl)) + '">'
               + (isBest ? '最快' : fsgn(dl)) + '</div>')
@@ -7953,11 +8065,11 @@ _ANALYSIS_TMPL = r"""
         || '没有可用于分段的圈（采样点不足）') + '</p>';
       return;
     }
-    if (meta) meta.textContent = '圈长基准 ' + Math.round(d.ref_dist_m) + 'm';
+    if (meta) meta.textContent = d.ref_dist_m == null ? '' : '圈长基准 ' + Math.round(d.ref_dist_m) + 'm';
     var best = secFind(d, d.actual_best_lap);
     var h = '<div class="an-stats">';
     // 主数值一律是**秒数**，圈号放副位：三格一起看时读数位置才对得齐
-    h += stat('实际最快圈', f3(d.actual_best_s) + 's',
+    h += stat('实际最快圈', d.actual_best_s == null ? '暂无完整圈' : f3(d.actual_best_s) + 's',
               best ? '第 ' + best.lap + ' 圈' : '');
     if (d.reliable) {
       h += stat('理论最快圈', f3(d.theoretical_best_s) + 's',
@@ -7965,7 +8077,7 @@ _ANALYSIS_TMPL = r"""
       h += stat('潜在空间', fsgn(d.potential_gain_s) + 's',
                 fsgn(d.potential_gain_pct) + '%', 'var(--ok)');
     } else {
-      h += stat('理论最快圈', '数据不足', d.note || '', 'var(--warn)');
+      h += stat('理论最快圈', '无法比较', d.note || '', 'var(--warn)');
     }
     h += '</div>' + secBars(d);
     h += '<p class="an-note">段边界按<b>距离</b>等分（不是按时间）：只有把边界钉在'
@@ -7982,15 +8094,16 @@ _ANALYSIS_TMPL = r"""
     box.innerHTML = h;
   }
 
+  let secRequest = 0;
   window.secReload = function (n) {
+    const request = ++secRequest;
     secN = parseInt(n, 10) || 4;
-    var meta = el('secMeta');
+    const meta = el('secMeta');
     if (meta) meta.textContent = '计算中…';
-    fetch(API + '/sectors?n=' + secN).then(function (r) { return r.json(); })
-      .then(renderSec, function (e) {
-        renderErr('分段', e);
-        if (meta) meta.textContent = '读取失败';
-      });
+    el('secBody').replaceChildren();
+    fetch(API + '/sectors?n=' + secN).then(r => r.json()).then(
+      d => { if (request === secRequest) renderSec(d); },
+      e => { if (request === secRequest) secFetchFail(e); });
   };
 
   // ------------------------------------------------------------ 轮胎滑移
@@ -8235,8 +8348,7 @@ _ANALYSIS_TMPL = r"""
     if (box) box.innerHTML = '<p class="an-note">滑移数据请求失败（见控制台）。</p>';
   }
 
-  fetch(API + '/sectors?n=' + secN).then(function (r) { return r.json(); })
-    .then(function (d) { SEC = d; renderSec(d); }, secFetchFail);
+  window.secReload(secN);
 
   fetch(API + '/slip').then(function (r) { return r.json(); })
     .then(function (d) { SLIP = d; renderSlip(); }, slipFetchFail);
@@ -8764,14 +8876,16 @@ _PIT_TMPL = r"""
   function stintTable() {
     var st = PIT.stints || [];
     if (!st.length) return '';
-    var h = '<p class="an-note">按进站切开的跑段（stint）：'
-      + '<b>均耗</b> = 该段油量差 ÷ 圈数；油量受引擎工况影响逐圈有波动，'
-      + '这里取段内平均。</p>'
+    var ev = PIT.fuel_unit === 'kWh';
+    var unit = ev ? ' kWh' : PIT.fuel_unit === 'pct' ? ' L' : '';
+    var h = '<p class="an-note">' + (ev ? '均耗为每圈净用电量，负值表示回充。'
+      : '按整圈划分跑段。每圈均耗等于段首量加段内加油量，减去段末量后再除以圈数。') + '</p>'
       + '<div class="an-wrap"><table class="an-table"><thead><tr>'
       + '<th>段</th><th>圈</th><th>圈数</th><th>时长</th>'
-      + '<th>段首油量</th><th>段末油量</th><th>段内均耗</th></tr></thead><tbody>';
+      + '<th>段首余量' + unit + '</th><th>段末余量' + unit + '</th><th>段内均耗</th></tr></thead><tbody>';
     for (var i = 0; i < st.length; i++) {
       var x = st[i];
+      var perLap = ev ? x.fuel_per_lap : x.fuel_per_lap_pct;
       h += '<tr><td>' + x.stint + (x.after_stop ? ' <span class="an-d">进站后</span>' : '')
         + '</td>'
         + '<td class="num">' + x.from_lap + '–' + x.to_lap + '</td>'
@@ -8779,7 +8893,7 @@ _PIT_TMPL = r"""
         + '<td class="num">' + f1(x.dur_s) + 's</td>'
         + '<td class="num">' + f2(x.gas_start) + '</td>'
         + '<td class="num">' + f2(x.gas_end) + '</td>'
-        + '<td class="num">' + (x.fuel_per_lap != null ? f2(x.fuel_per_lap) : '-')
+        + '<td class="num">' + (perLap == null ? '无法计算' : f2(perLap) + (ev ? ' kWh' : ' 个百分点'))
         + '</td></tr>';
     }
     return h + '</tbody></table></div>';
@@ -8787,16 +8901,14 @@ _PIT_TMPL = r"""
 
   function pitList() {
     var ps = PIT.pitstops || [];
-    if (!ps.length) {
-      return '<p class="an-note">本场<b>没有检测到进站加油</b>'
-        + '（油量全程单调下降）。换胎窗口无法从遥测判断——'
-        + 'GT7 广播协议不含轮胎磨损字段。</p>';
-    }
-    var h = '<p class="an-note">检测到 <b>' + ps.length + ' 次进站</b>'
-      + '（油量环跳 &gt;5% 判定；点行跳到遥测对应时刻）：</p>'
+    if (PIT.fuel_unit === 'kWh') return '<p class="an-note">纯电车的能量回收不计作加油。</p>';
+    if (!PIT.fuel_unit) return '<p class="an-note">缺少容量，无法判断加油情况。</p>';
+    if (!ps.length) return '<p class="an-note">本场未检测到超过 5 个百分点的加油。遥测不含轮胎磨损数据。</p>';
+    var h = '<p class="an-note">检测到 <b>' + ps.length + ' 次加油</b>'
+      + '（油量增加超过 5 个百分点，点击可跳到对应时刻）</p>'
       + '<div class="an-wrap"><table class="an-table"><thead><tr>'
       + '<th>#</th><th>出站圈</th><th>时刻（圈内秒）</th>'
-      + '<th>加油前</th><th>加油后</th></tr></thead><tbody>';
+      + '<th>加油前 L</th><th>加油后 L</th></tr></thead><tbody>';
     for (var i = 0; i < ps.length; i++) {
       var p = ps[i];
       h += '<tr class="ev-row" onclick="pitPin(' + p.lap + ',' + p.t_rel + ')">'
@@ -9456,26 +9568,19 @@ _TELEMETRY_TMPL = r"""
 
 
 def _js_str(s: Any) -> str:
-    """把任意字符串变成可安全放进**内联 JS 字符串字面量**的内容。
+    r"""编码内联脚本和双引号 HTML 属性中的 JS 字符串内容。
 
-    🔴 这是 HTML 转义覆盖不到的上下文：`onclick="sessRen('...')"` 里，
-       JS 的元字符是 `'` / `\\` / 换行，不是 `<` / `&`。
-
-    用法是把结果放进**双引号** JS 字面量（调用处写 `&quot;`，因为外层是
-    HTML 属性），所以这里只转义能"逃出双引号"的字符：
-      · `\\` 必须先转，否则后面加的反斜杠会被二次转义；
-      · `"` 转成 `\\"`（HTML 里写成 &quot; 之后是纯 `"`，但内联 JS 仍可能
-        从别处拿到裸引号，所以两侧都处理）；
-      · `<` 转成 `\\x3c` —— 这一条是**防提前闭合 script/属性**的兜底，
-        顺便让 JSON 风格的 `</script>` 无法生效；
-      · U+2028/U+2029 是 JS 的行终止符，字符串里出现就是语法错误。
+    HTML 解析比 JS 更早。双引号会结束属性，& 可能触发实体解码，
+    所以两者在属性内都写成 JS 十六进制转义。引号由调用者添加。
     """
     out = []
     for ch in str(s):
         if ch == "\\":
             out.append("\\\\")
         elif ch == '"':
-            out.append('\\"')
+            out.append("\\x22")
+        elif ch == "&":
+            out.append("\\x26")
         elif ch == "'":
             out.append("\\'")
         elif ch == "<":
@@ -9514,7 +9619,7 @@ def build_sessions_page(hist: Path) -> str:
         <a href="/" style="color:var(--accent)">实时仪表盘</a>确认是否在收数据</li>
   </div>
 </div>"""
-        return _page_shell("历史场次", body)
+        return _page_shell("历史场次", body + _TRASH_BODY + _SESSIONS_PAGE_JS)
 
     rows = []
     for s in sessions:
@@ -9532,7 +9637,24 @@ def build_sessions_page(hist: Path) -> str:
         f_js = _js_str(fname)                # 用于内联 JS 字符串字面量
         star = ' <span style="color:#d4a017">★</span>' if s["favorite"] else ""
         anom = s.get("anomalous")
-        badge = ' <span class="anom-badge">异常</span>' if anom else ""
+        phase = s.get("storage_state")
+        if phase == "OPEN":
+            label = "录制中" if s["live"] else "未确认关闭"
+        elif phase == "PENDING":
+            label = "等待对账"
+        elif s.get("read_error"):
+            label = "读取不完整"
+        elif phase == "UNKNOWN":
+            label = "未登记或已变更"
+        elif s.get("auto_trash_candidate"):
+            label = "待移入回收站"
+        elif anom:
+            label = "已恢复，保留" if s.get("keep_restored") else "异常"
+        else:
+            label = ""
+        badge = f' <span class="anom-badge">{label}</span>' if label else ""
+        disabled = "" if phase == "CLOSED" else "disabled"
+        revision = _html.escape(s.get("revision") or "", quote=True)
         # 车型单元格 = [品牌] 车名 [组别徽章]。品牌/组别都可能为空
         # （街车、社区表未收录），空就什么都不加，别渲染空徽章。
         car_cell = _html.escape(s.get('car_name') or '') or '<span class="dim">-</span>'
@@ -9556,8 +9678,8 @@ def build_sessions_page(hist: Path) -> str:
           onclick="sessPost(&quot;{f_js}&quot;,&quot;favorite&quot;,{str(not s['favorite']).lower()})">{'★' if s['favorite'] else '☆'}</button>
         <button class="sbtn" title="改名"
           onclick="sessRen(&quot;{f_js}&quot;)">✎</button>
-        <button class="sbtn" title="删除"
-          onclick="sessDel(&quot;{f_js}&quot;)">🗑</button>
+        <button class="sbtn" title="删除" {disabled} data-revision="{revision}"
+          onclick="sessDel(&quot;{f_js}&quot;,this.dataset.revision)">🗑</button>
         <button class="sbtn" title="下载原始数据"
           onclick="location.href='/api/v1/sessions/{f_url}/download'">⬇</button>
       </td>
@@ -9571,7 +9693,8 @@ def build_sessions_page(hist: Path) -> str:
       <input type="checkbox" id="favOnly" onchange="applySessFilters()"> 只看收藏 ★
     </label></h2>
   <p style="font-size:12.5px;color:var(--muted);margin:-4px 0 8px">
-    异常场次（菜单/停车场/刚点火残片：无完成圈或唯一圈 &lt;20s）会在加载时自动归档到下方「回收站」，可恢复。</p>
+    未完成有效圈的已关闭场次默认仅标记为待移入。可在下方回收站启用自动移入，已恢复的场次会保留。
+    旧文件需在停录后执行 <code>storage migrate</code> 登记，登记前仅支持查看和标注。</p>
   <table id="sessTable">
     <tr><th>场次</th><th>车型</th><th>采集时间</th>
         <th style="text-align:right">大小</th>
@@ -9610,11 +9733,12 @@ _TRASH_BODY = """
     <span id="trashSummary" style="float:right;font-weight:400;
       font-size:12px;color:var(--muted)"></span></h2>
   <p style="font-size:12.5px;color:var(--muted)">
-    删除的场次先移入 <b>data/_trash/</b>，超过保留期后由服务自动真删
-    （每小时检查一次，设 <b>0</b> 天 = 永不自动清理）；也可以在这里手动清理。<br>
-    带 <span class="anom-badge" style="margin-left:0">异常</span> 标记的是「没有完成圈，
-    或唯一圈不足 20 秒」的残片场次（菜单 / 停车场 / 刚点火）——它们会被自动归档到这里，
-    可恢复，也可彻底删除。</p>
+    删除的场次先移入 <b>data/_trash/</b>，从移入时刻起计算保留期。到期后每小时清理一次，设为 0 可关闭自动清理。
+    旧记录从迁移登记时起算，无法核验的文件会保留。</p>
+  <label style="font-size:13px;cursor:pointer">
+    <input id="autoTrash" type="checkbox" disabled onchange="setAutoTrash(this.checked)">
+    加载列表时自动移入已关闭且没有完成圈的场次（恢复后保留）
+  </label>
   <div id="trashInfo" style="font-size:13px;margin:10px 0">加载中…</div>
   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
     <label style="font-size:13px">保留天数：
@@ -11043,13 +11167,21 @@ def build_trash_view_page(hist: Path, name: str) -> str:
     except OSError:
         st = None
     size_kb = round((st.st_size if st else 0) / 1024, 1)
-    modified = (datetime.fromtimestamp(st.st_mtime).strftime("%Y-%m-%d %H:%M")
-                if st else "-")
+    state = storage.inspect_session(hist, target)
+    deleted = "未知，暂停自动清理"
+    if state and storage.valid_deletion(state, time.time()):
+        deleted = datetime.fromtimestamp(state.trashed_at).strftime("%Y-%m-%d %H:%M")
+        if state.time_source == "migration":
+            deleted += "（迁移起算）"
+    can_change = _storage_phase(state) == "TRASHED"
+    disabled = "" if can_change else "disabled"
+    revision = _js_str(state.revision if can_change else "")
     try:
         stats = analyze_session(target)
     except Exception as e:
         stats = {"error": f"解析失败: {e}"}
-    anomalous = _is_anomalous(_best_lap_of(target))
+    scan = _session_scan(target)
+    anomalous = scan.status == "no_complete_lap"
     car = stats.get("car_name") or "未知"
     dur = stats.get("duration")
     laps = stats.get("laps") or []
@@ -11057,11 +11189,13 @@ def build_trash_view_page(hist: Path, name: str) -> str:
     best = stats.get("best_lap")
     reason = ("异常场次：没有完成圈，或唯一圈不足 20 秒（菜单 / 停车场 / 刚点火残片）"
               if anomalous else "用户手动删除的场次")
+    if not scan.complete:
+        reason = "无法完整读取此场次，请保留原件并离线核验。"
     traj = _session_trajectory(target)
     traj_attr = _html.escape(json.dumps(traj, ensure_ascii=False))
     facts = [("车型", _html.escape(str(car))),
              ("大小", f"{size_kb} KB"),
-             ("删除时间", _html.escape(modified)),
+             ("删除时间", _html.escape(deleted)),
              ("时长", f"{dur:.1f}s" if isinstance(dur, (int, float)) else "-"),
              ("有效圈", str(len(valid)))]
     if best:
@@ -11092,8 +11226,9 @@ def build_trash_view_page(hist: Path, name: str) -> str:
     </div>
   </div>
   <div class="tk-acts" style="margin-top:14px">
-    <button class="sbtn" onclick="trashAct('{nm_js}','restore')">↩ 恢复到历史</button>
-    <button class="sbtn" onclick="trashAct('{nm_js}','delete')">✕ 彻底删除</button>
+    <button class="sbtn" {disabled} onclick="trashAct('{nm_js}','restore')">↩ 恢复到历史</button>
+    <button class="sbtn" {disabled} onclick="trashAct('{nm_js}','delete')">✕ 彻底删除</button>
+    {"" if can_change else "待离线核验"}
   </div>
 </div>
 <script>
@@ -11101,7 +11236,7 @@ def build_trash_view_page(hist: Path, name: str) -> str:
 function trashAct(name, act){{
   if(act==='delete' && !confirm('彻底删除该场次？此操作不可恢复。')) return;
   fetch('/api/v1/trash/'+encodeURIComponent(name)+'/'+act,
-    {{method:'POST',headers:{{'Content-Type':'application/json'}},body:'{{}}'}})
+    {{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{revision:'{revision}'}})}})
     .then(function(r){{return r.json();}}).then(function(d){{
       if(!d.ok){{ alert('操作失败：'+(d.error||'')); return; }}
       location.href='/sessions';
@@ -11221,9 +11356,8 @@ window.trackRen = function (id) {{
       {''.join(lap_rows)}</table>''' if lap_rows else
      '<p style="font-size:13px;color:var(--muted)">未能识别出完整的圈（可能只跑了几秒）</p>'}
 </div>"""
-    # 文件名要嵌进 JS 的单引号字符串里：把反斜杠和单引号剥掉，
-    # 免得带奇怪字符的文件名把 __FILE__ 那行拆掉、整段脚本挂掉。
-    js_file = path.name.replace("\\", "").replace("'", "")
+    # 各详情卡片请求同一场次。转义时保留原文件名中的引号和其他合法字符。
+    js_file = _js_str(path.name)
     # 标题优先用识别出的赛道名（比协议给的 null/unknown 有用得多）
     page_title = (trk.get("name") if trk.get("track_id") is not None
                   and trk.get("name") else None) \
@@ -11623,6 +11757,7 @@ input[type="color"] { width:32px; height:24px; padding:0; vertical-align:middle;
 .k.orange { background:#fd7e14 } .k.red { background:#dc3545 }
 .bar-row output { width:42px; text-align:right; font-family:var(--mono);
   font-size:11px; color:var(--muted); }
+#oFuel { min-width:42px; width:auto; white-space:nowrap; }
 /* 实时曲线：分面小图（small multiples），每个通道独立 Y 轴与刻度 */
 .chsvg { display:block; }
 .chaxis { font-size:9px; }
@@ -11780,10 +11915,9 @@ th { color:var(--muted); font-weight:500; }
       </section>
       <section>
         <h4>油量 / 电量</h4>
-        <p>燃油车显示<b>剩余油量百分比</b>（GT7 的 gasLevel，低于 20% 进度条转红）；
-           纯电车显示<b>剩余电量 kWh</b>（GT7 在纯电车时把 gasLevel 字段当成电量上报，
-           油箱容量为 0，据此自动识别动力类型）。</p>
-        <p class="dim">用于判断还能跑几圈或是否需要进站。</p>
+        <p>燃油车和卡丁车按油箱容量显示<b>剩余油量百分比</b>，低于 20% 时进度条转红。
+           纯电车显示<b>剩余电量 kWh</b>，净电耗包含回充。</p>
+        <p class="dim">油量策略参考最近的每圈均耗，按当前圈还需跑一整圈估算。</p>
       </section>
       <section>
         <h4>踏板</h4>
@@ -12542,8 +12676,6 @@ function fmtLap(sec) {
   return m + ':' + s.toFixed(3).padStart(6, '0');
 }
 
-// 圈速兜底：GT7 不报 last_lap 时，用「本圈起点时刻」跳变反推上一圈用时。
-let lapFbPrevStart = 0, lapFbList = [], lapFbSession = 0;
 function render(s) {
   const L = s.latest;
   if (!L) return;
@@ -12803,37 +12935,28 @@ function render(s) {
   // —— 圈速与油量 / 电量 ——
   $('lapNo').textContent = (L.lap != null && L.lap >= 0 && L.lap < 65000)
     ? L.lap : '-';
-  $('bestLap').textContent = fmtMs(L.best_lap_ms);
-  $('lastLap').textContent = fmtMs(L.last_lap_ms);
+  const times = s.lap_times || [];
+  const numbers = s.lap_numbers || [];
+  const byCrossing = new Map(times);
+  // 新状态按本场的冲线展示成绩，避免带入开录前的值。旧接收器仍可显示游戏字段。
+  const tracked = numbers.length > 0 || s.lap_time_missing != null;
+  $('bestLap').textContent = fmtMs(tracked ? s.session_best_lap_ms : L.best_lap_ms);
+  $('lastLap').textContent = fmtMs(tracked ? byCrossing.get(s.completed_laps) : L.last_lap_ms);
   $('lapsInRace').textContent = (L.laps_in_race != null && L.laps_in_race > 0)
     ? L.laps_in_race : '-';
 
-  // 🔴 动力类型决定「能量」语义：
-  //   · fuel / kart：gas_level = 油量百分比（0~100），gas_capacity = 容量
-  //   · electric：gas_capacity == 0，**gas_level = 剩余电量 kWh**
-  // 所以纯电车按 kWh 显示，油量策略也换成「电量够不够跑完剩余圈数」。
-  const isEV = s.powertrain === 'electric';
-  // 卡片标题与行标签随动力类型切换（油量→电量），术语一致
+  // 接收端已按油箱容量归一化。电车只知道剩余 kWh，无法推算电池百分比。
+  const isEV = s.fuel_unit === 'kWh';
   $('lapCardTitle').textContent = isEV ? '圈速与电量' : '圈速与油量';
   $('fuelLabel').textContent = isEV ? '电量' : '油量';
-  const hasEnergy = (typeof L.gas_level === 'number' && L.gas_level > 0);
+  const remainingEnergy = s.fuel_pct;
+  const hasEnergy = (isEV || s.fuel_unit === 'pct') && Number.isFinite(remainingEnergy);
   const ff = $('fFuel');
-  if (!hasEnergy) {
-    ff.style.width = '0'; $('oFuel').textContent = '--';
-  } else if (isEV) {
-    // 纯电：gas_level 是 kWh 剩余电量，没有 0~100 的百分比基准，
-    // 进度条按一个假定的电池容量标尺（GT7 电车普遍 20~80 kWh）满程显示。
-    const kWh = L.gas_level;
-    const pctOfBattery = Math.min(100, Math.max(0, kWh / 60 * 100));
-    ff.style.width = pctOfBattery + '%';
-    ff.className = 'fill fuel' + (pctOfBattery < 20 ? ' low' : '');
-    $('oFuel').textContent = kWh.toFixed(1) + ' kWh';
-  } else {
-    const fuel = Math.min(L.gas_level, 100);
-    ff.style.width = fuel + '%';
-    ff.className = 'fill fuel' + (fuel < 20 ? ' low' : '');
-    $('oFuel').textContent = fuel.toFixed(0) + '%';
-  }
+  ff.parentElement.style.visibility = isEV ? 'hidden' : '';
+  ff.style.width = hasEnergy && !isEV ? Math.min(100, remainingEnergy) + '%' : '0';
+  ff.className = 'fill fuel' + (hasEnergy && !isEV && remainingEnergy < 20 ? ' low' : '');
+  $('oFuel').textContent = !hasEnergy ? '--'
+    : isEV ? remainingEnergy.toFixed(1) + ' kWh' : remainingEnergy.toFixed(0) + '%';
   const turbo = (typeof L.turbo_boost === 'number') ? L.turbo_boost : 0;
   $('fTurbo').style.width = Math.min(turbo / 3 * 100, 100) + '%';
   $('oTurbo').textContent = turbo.toFixed(2);
@@ -12841,25 +12964,14 @@ function render(s) {
   // —— 油量 / 电量策略：均耗 vs 剩余圈数 ——
   const lf = s.lap_fuel || [];
   const fs2 = $('fuelStrategy');
-  const perUnit = isEV ? 'kWh' : '%';
-  // 🔴 油车要求 gas_capacity > 0（有油箱才有「燃油地图」概念）；
-  //    电车 gas_capacity == 0，但**更**需要这个策略（判断电量能否跑完剩余圈数），
-  //    所以电车用 isEV 单独放行。
-  const canStrategy = (lf.length >= 1 && L.lap != null && L.laps_in_race > 0
-    && L.laps_in_race >= L.lap && (isEV || L.gas_capacity > 0));
-  // 🔴 `avg` 必须声明在 if **外层**：下面的「进站窗口」要用它算最晚进站圈。
-  //    它是从 if 块里提上来的 —— 曾经写成块内 `const avg`，于是油车跑完第 1 圈
-  //    （canStrategy 成立）之后，块外那句 `avg > 0` 直接抛
-  //    `ReferenceError: avg is not defined`，render() 从这里**中断** →
-  //    它后面的圈速列表 / 实时曲线 / 行车轨迹 / G-G 图**全部永远停在初始状态**
-  //    （用户看到的就是「跑了好几圈，圈速列表还是空的占位符」）。
-  let avg = 0;
+  const perUnit = isEV ? ' kWh' : ' 个百分点';
+  const usable = hasEnergy && lf.length && lf.every(x => Number.isFinite(x[1]));
+  const avg = usable ? lf.reduce((a, x) => a + x[1], 0) / lf.length : null;
+  const canStrategy = usable && L.lap > 0 && L.laps_in_race >= L.lap && L.laps_in_race < 65000;
   if (canStrategy) {
-    const used = lf.reduce((a, x) => a + Math.max(0, x[1]), 0);
-    avg = used / lf.length;                             // %或 kWh / 圈
     const remain = L.laps_in_race - L.lap + 1;          // 含当前圈
     const projected = avg * remain;
-    const margin = L.gas_level - projected;             // 百分点或 kWh
+    const margin = remainingEnergy - projected;             // 百分点或 kWh
     // 🔴 油车可以调燃油地图省油；电车没有燃油地图，只提示电量够不够
     let advice;
     if (isEV) {
@@ -12873,9 +12985,9 @@ function render(s) {
     fs2.innerHTML = (isEV ? '电量策略：' : '油量策略：') + '剩 ' + remain + ' 圈 · 均耗 '
       + avg.toFixed(1) + perUnit + '/圈 · 预计需 ' + projected.toFixed(0) + perUnit
       + ' · 余量 ' + (margin >= 0 ? '+' : '') + margin.toFixed(1) + perUnit + ' — ' + advice;
-  } else if (lf.length >= 1) {
-    fs2.textContent = '已跑 ' + lf.length + ' 圈 · 均耗 '
-      + (lf.reduce((a, x) => a + Math.max(0, x[1]), 0) / lf.length).toFixed(1) + perUnit + '/圈';
+  } else {
+    fs2.textContent = usable ? '最近 ' + lf.length + ' 圈 · 均耗 '
+      + avg.toFixed(1) + perUnit + '/圈' : lf.length ? '能量数据不足，无法计算均耗' : '';
   }
 
   // —— 进站窗口（纯油量口径）——
@@ -12885,11 +12997,11 @@ function render(s) {
   //    电量是否够跑完已在上面的策略行里，这里留空。
   const pw = $('pitWindow');
   if (pw) {
-    if (canStrategy && !isEV && avg > 0 && typeof L.gas_level === 'number') {
-      const lapsLeft = L.gas_level / avg;          // 还能跑几圈（含小数）
+    if (canStrategy && !isEV && avg > 0) {
+      const lapsLeft = remainingEnergy / avg;          // 还能跑几圈（含小数）
       const full = Math.floor(lapsLeft);           // 能完整跑完的圈数
       let txt, col;
-      if (L.laps_in_race > 0 && L.lap + lapsLeft >= L.laps_in_race) {
+      if (lapsLeft >= L.laps_in_race - L.lap + 1) {
         txt = '✅ 油量足够跑完剩余 ' + (L.laps_in_race - L.lap + 1) + ' 圈，无需进站';
         col = 'var(--ok)';
       } else if (full <= 0) {
@@ -12910,42 +13022,31 @@ function render(s) {
   }
 
   // —— 每圈圈速列表（新圈在上，最快圈标绿★）——
-  // 🔴 优先用接收器攒的 lap_times；本场没收到（GT7 不报 last_lap 的场景），
-  //    改用量产「本圈起点时刻」的跳变反推上一圈用时，列表不空白。
-  let lt = s.lap_times || [];
-  if (!lt.length && s.lap_started_at && s.lap_time_source === 'lap' && L.lap > 1) {
-    if (lapFbSession !== s.session_start) { lapFbPrevStart = 0; lapFbList = []; lapFbSession = s.session_start; }
-    if (lapFbPrevStart && s.lap_started_at !== lapFbPrevStart) {
-      const durMs = Math.round((s.lap_started_at - lapFbPrevStart) * 1000);
-      // 用兜底列表长度顺次编号（1,2,3…），不依赖 L.lap 时序，避免差一帧错号
-      if (durMs > 20000 && durMs < 600000) lapFbList.push([lapFbList.length + 1, durMs]);
-    }
-    lapFbPrevStart = s.lap_started_at;
-    lt = lapFbList;
-  }
+  // 以真实圈号匹配轨迹。老状态只存序号，仍按原样显示。
+  const lt = numbers.length ? numbers.map(([i, lap]) => [lap, byCrossing.get(i)]) : times;
   const el = $('lapList');
   if (!lt.length) {
     el.innerHTML = '<div class="laprow empty">跑完第一圈后这里会逐圈记录</div>';
   } else {
-    const best = Math.min.apply(null, lt.map(x => x[1]));
+    const best = s.session_best_lap_ms || Math.min(...times.map(x => x[1]));
     el.innerHTML = lt.slice().reverse().map(([n, ms]) => {
-      const isBest = ms === best && lt.length > 1;
+      const isBest = ms === best && s.completed_laps > 1;
       // 与最快圈的差值（秒）。最快圈自己显示 BEST；其余按快慢着色：
       // 0.3s 内算「咬得住」给绿，再慢就是红 —— 一眼看出哪圈掉时间了。
       const d = (ms - best) / 1000;
-      const dtx = isBest ? 'BEST' : '+' + d.toFixed(2);
+      const dtx = ms == null ? '' : isBest ? 'BEST' : '+' + d.toFixed(2);
       const dcls = isBest ? '' : (d <= 0.3 ? ' a' : ' b');
-      const no = n < 10 ? '0' + n : String(n);
+      const no = n < 10 ? '0' + Number(n) : String(Number(n));
       return '<div class="laprow' + (isBest ? ' best' : '') + '">' +
              '<i class="lno">' + no + '</i>' +
-             '<b class="lt">' + fmtMs(ms) + '</b>' +
+             '<b class="lt">' + (ms == null ? '暂无成绩' : fmtMs(ms)) + '</b>' +
              '<i class="ld' + dcls + '">' + dtx + '</i></div>';
     }).join('');
   }
 
   drawChart(s.history);
   mapLastPath = s.path || [];
-  renderMapLapOptions(s.lap_times);
+  renderMapLapOptions(lt, s.session_best_lap_ms);
   drawMap(mapLastPath);
   drawGG(s.gg);
 
@@ -13231,15 +13332,15 @@ function refreshMapLegend() {
   }
 }
 
-function renderMapLapOptions(lt) {
+function renderMapLapOptions(lt, sessionBest) {
   const sel = $('mapLapSel'); if (!sel) return;
   lt = lt || [];
-  const best = lt.length > 1 ? Math.min.apply(null, lt.map(x => x[1])) : null;
+  const best = sessionBest || Math.min(...lt.map(x => x[1]).filter(Number.isFinite));
   let html = '<option value="0">整场</option>';
   for (let i = lt.length - 1; i >= 0; i--) {     // 新圈排在前面
-    const n = lt[i][0], ms = lt[i][1];
-    html += '<option value="' + n + '">第 ' + n + ' 圈 · ' + fmtMs(ms) +
-      (ms === best ? ' ★最快' : '') + '</option>';
+    const n = Number(lt[i][0]), ms = lt[i][1];
+    html += '<option value="' + n + '">第 ' + n + ' 圈 · ' + (ms == null ? '暂无成绩' : fmtMs(ms)) +
+      (lt.length > 1 && ms === best ? ' ★最快' : '') + '</option>';
   }
   sel.innerHTML = html;
   // 换场次后原先选中的圈可能已不存在，退回「整场」
@@ -13524,6 +13625,7 @@ let _noRespStreak = 0;
 // 首次 / 断档（首帧跳号）/ 接收器重启（seq 回退）时强制全量。
 let liveHist = [];
 let liveSeq = 0;
+let liveHistorySession = null;
 let forceFull = true;
 let _inFlight = false;
 
@@ -13534,7 +13636,10 @@ function poll() {
   if (_inFlight) return;
   _inFlight = true;
   let url = '/api/state?frames=' + prefs.chartWindow;
-  if (!forceFull && liveSeq) url += '&since=' + liveSeq;
+  if (!forceFull && liveSeq) {
+    url += '&since=' + liveSeq;
+    if (liveHistorySession) url += '&since_session=' + encodeURIComponent(liveHistorySession);
+  }
 
   fetch(url)
     .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
@@ -13543,10 +13648,13 @@ function poll() {
     .then(d => {
       _noRespStreak = 0;
       try {
-        // 接收器重启：序号归零 → 本地缓冲作废，下一拍拉全量
-        if (d.seq && liveSeq && d.seq < liveSeq) {
+        // 切场时序号仍可能递增，不能仅靠 q 回退判断曲线需要清空。
+        const resetHistory = (d.seq != null && d.seq < liveSeq)
+          || (d.history_session_id || null) !== liveHistorySession;
+        if (resetHistory) {
           liveHist = []; liveSeq = 0; forceFull = true;
         }
+        liveHistorySession = d.history_session_id || null;
         const inc = d.history || [];
         const firstQ = inc.length ? (inc[0].q || 0) : 0;
         // 空响应（暂停时没有新帧）不算断档，别把曲线清空
@@ -13555,7 +13663,7 @@ function poll() {
           : false;
         if (forceFull || !liveHist.length || gap) {
           liveHist = inc.slice();
-          forceFull = gap;          // 断档 → 下一拍再拉一次全量补历史
+          forceFull = gap || (resetHistory && !inc.length);
         } else if (inc.length) {
           liveHist = liveHist.concat(inc);
           const cap = Math.max(600, prefs.chartWindow);
@@ -15068,26 +15176,102 @@ class BoundedHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
     def __init__(self, addr, handler, max_workers: int = 48):
-        super().__init__(addr, handler)
         self._workers = threading.BoundedSemaphore(max_workers)
+        self._stopping = threading.Event()
+        self._serving = threading.Event()
+        self._clients: set[socket.socket] = set()
+        self._changed = threading.Condition()
+        super().__init__(addr, handler)
+
+    def service_actions(self):
+        # 首轮轮询后已进入 BaseServer 的服务循环，此时才可以跨线程 shutdown。
+        self._serving.set()
+
+    def run_until(self, stop_requested) -> None:
+        """主线程等待停止请求或服务线程退出，信号处理器不执行阻塞调用。"""
+        if stop_requested():
+            return
+        ended = threading.Event()
+        failures = []
+
+        def serve():
+            try:
+                self.serve_forever(poll_interval=0.05)
+            except BaseException as exc:
+                failures.append(exc)
+            finally:
+                ended.set()
+
+        worker = threading.Thread(target=serve, name="dashboard-http")
+        worker.start()
+        try:
+            while not stop_requested() and not ended.wait(0.05):
+                pass
+        finally:
+            self._stopping.set()
+            # 启动过程中收到信号，或服务线程在首轮轮询前抛错。
+            while not ended.is_set() and not self._serving.wait(0.05):
+                pass
+            if not ended.is_set():
+                self.shutdown()
+            worker.join()
+        if failures:
+            raise failures[0]
+        if not stop_requested():
+            raise RuntimeError("HTTP 服务意外退出")
+
+    def shutdown(self):
+        self._stopping.set()
+        super().shutdown()
 
     def process_request(self, request, client_address):
-        self._workers.acquire()
-        try:
-            super().process_request(request, client_address)
-        except Exception:
-            self._workers.release()
-            raise
+        while not self._stopping.is_set():
+            if not self._workers.acquire(timeout=0.05):
+                continue
+            if self._stopping.is_set():
+                self._workers.release()
+                break
+            with self._changed:
+                self._clients.add(request)
+            try:
+                super().process_request(request, client_address)
+            except BaseException:
+                self._release_client(request)
+                raise
+            return
+        # 信号量排队中的连接还没有分配给工作线程。
+        self.shutdown_request(request)
+
+    def _release_client(self, request):
+        self._workers.release()
+        with self._changed:
+            self._clients.discard(request)
+            self._changed.notify_all()
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._workers.release()
+            self._release_client(request)
+
+    def server_close(self):
+        self._stopping.set()
+        super().server_close()
+        with self._changed:
+            clients = list(self._clients)
+        for client in clients:
+            try:
+                client.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        # 唤醒空闲的 keep-alive 连接，给进行中的短提交留出收尾时间。
+        # 长操作仍由场次提交意图保证可恢复，避免退出时一直等待磁盘。
+        with self._changed:
+            self._changed.wait_for(lambda: not self._clients, timeout=0.5)
 
 
 def main() -> int:
-    global PAGE, HUB, _GZIP_ENABLED
+    global PAGE, HUB, _GZIP_ENABLED, _JOBS
 
     # Windows 控制台默认 GBK 编码，遇到 ⚠/emoji 会 UnicodeEncodeError 直接崩溃
     # （打包成 exe 后尤其明显）。放宽为「不可编码字符用 ? 代替」即可避免。
@@ -15130,60 +15314,54 @@ def main() -> int:
 
     status_path = Path(args.status).resolve()
     HUB = TelemetryHub(status_path)
-    # 后台按 10Hz 刷新：增量协议下，慢速 API 消费者也能拿到完整窗口
-    HUB.start_background_refresh()
+    _JOBS = _BackgroundJobs()
+    stopping = False
 
-    # 后台预热场次索引（把每个场次的「最快圈」算一遍并落盘）。
-    # 🔴 不预热的话，容器重启后**第一次**打开「历史场次」要把 72 个场次、
-    #    520MB 全部解析一遍 —— 实测 25 秒白屏转圈。预热在后台慢慢做，
-    #    用户点进去时索引已经就绪。
-    threading.Thread(target=warm_session_index, args=(hist,),
-                     daemon=True, name="warm-index").start()
+    def request_stop(sig: Any, frm: Any) -> None:
+        nonlocal stopping
+        stopping = True
 
-    class Handler(DashboardHandler):
-        pass
-
-    srv = BoundedHTTPServer((args.bind, args.port), Handler, max_workers=48)
-    srv.daemon_threads = True
-    # ⚠️ 必须挂在 server 实例上——handler 里读的是 self.server.history_dir。
-    #    挂在 Handler 类上是无效的（早期版本踩过，报
-    #    "'ThreadingHTTPServer' object has no attribute 'history_dir'"）。
-    srv.history_dir = str(hist)  # type: ignore[attr-defined]
-    srv.coach_upstream = upstream
-    srv.allow_hosts = tuple(args.allow_host or ())  # type: ignore[attr-defined]
-
-    print("=" * 62, flush=True)
-    print("GT7 遥测 Web 仪表盘", flush=True)
-    print(f"  本机访问: http://127.0.0.1:{args.port}", flush=True)
-    if args.bind == "0.0.0.0":
-        # 🔴 把真实 IP 全列出来：原来只打一句 `http://<本机IP>:8787` 占位符，
-        #    等于让用户在平板/手机上自己猜地址。局域网可达是核心用法，
-        #    这里就该给出可直接复制粘贴的 URL。
-        for ip in _lan_ipv4_addresses():
-            print(f"  局域网访问: http://{ip}:{args.port}", flush=True)
-        if not _lan_ipv4_addresses():
-            print("  ⚠ 未探测到局域网 IPv4 地址（单机/虚拟机环境？）", flush=True)
-    print(f"  状态文件: {status_path}", flush=True)
-    print(f"  历史场次: {hist}", flush=True)
-    if args.allow_host:
-        print(f"  额外允许的 Host: {', '.join(args.allow_host)}", flush=True)
-    if not status_path.exists():
-        print("  ⚠ 状态文件不存在——请确认接收器带 --status-file 参数启动", flush=True)
-    print("=" * 62, flush=True)
-
-    def shutdown(sig: Any, frm: Any) -> None:
-        print("\n收到信号，关闭…", flush=True)
-        srv.shutdown()
-
-    signal.signal(signal.SIGINT, shutdown)
-    signal.signal(signal.SIGTERM, shutdown)
-
+    # 先注册信号再绑定端口。重复信号仅设置同一个标志，不重入 shutdown。
+    signal.signal(signal.SIGINT, request_stop)
+    signal.signal(signal.SIGTERM, request_stop)
+    srv = BoundedHTTPServer((args.bind, args.port), DashboardHandler, max_workers=48)
     try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        # ⚠️ 必须挂在 server 实例上——handler 里读的是 self.server.history_dir。
+        #    挂在 Handler 类上是无效的（早期版本踩过，报
+        #    "'ThreadingHTTPServer' object has no attribute 'history_dir'"）。
+        srv.history_dir = str(hist)  # type: ignore[attr-defined]
+        srv.coach_upstream = upstream
+        srv.allow_hosts = tuple(args.allow_host or ())  # type: ignore[attr-defined]
+
+        print("=" * 62, flush=True)
+        print("GT7 遥测 Web 仪表盘", flush=True)
+        print(f"  本机访问: http://127.0.0.1:{srv.server_port}", flush=True)
+        if args.bind == "0.0.0.0":
+            # 🔴 把真实 IP 全列出来：原来只打一句 `http://<本机IP>:8787` 占位符，
+            #    等于让用户在平板/手机上自己猜地址。局域网可达是核心用法，
+            #    这里就该给出可直接复制粘贴的 URL。
+            for ip in _lan_ipv4_addresses():
+                print(f"  局域网访问: http://{ip}:{srv.server_port}", flush=True)
+            if not _lan_ipv4_addresses():
+                print("  ⚠ 未探测到局域网 IPv4 地址（单机/虚拟机环境？）", flush=True)
+        print(f"  状态文件: {status_path}", flush=True)
+        print(f"  历史场次: {hist}", flush=True)
+        if args.allow_host:
+            print(f"  额外允许的 Host: {', '.join(args.allow_host)}", flush=True)
+        if not status_path.exists():
+            print("  ⚠ 状态文件不存在——请确认接收器带 --status-file 参数启动", flush=True)
+        print("=" * 62, flush=True)
+
+        if not stopping:
+            HUB.start_background_refresh()
+            _JOBS.start("storage-recovery", storage.reconcile_all, hist, _JOBS.stopping)
+            _JOBS.start("warm-index", warm_session_index, hist)
+        srv.run_until(lambda: stopping)
     finally:
+        _JOBS.stopping.set()
         srv.server_close()
+        HUB.stop_background_refresh()
+        _JOBS.close()
         print("已退出", flush=True)
     return 0
 

@@ -172,15 +172,9 @@ EOF
     ;;
 
   clean)
-    echo "⚠ 即将删除所有已采集数据"
-    du -sh "$DATA" 2>/dev/null
-    read -p "  确认删除？(yes/no) " ans
-    if [ "$ans" = "yes" ]; then
-      rm -f "$DATA"/*.jsonl
-      echo "  ✓ 已清理"
-    else
-      echo "  已取消"
-    fi
+    # 由镜像内的共享协议打印文件名和版本，输入 yes 后逐项复核并移入回收站。
+    docker compose run --rm --no-deps -T gt7-recorder \
+      python gt7-recorder.py storage clean --root /data --apply
     ;;
 
   *)

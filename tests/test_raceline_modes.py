@@ -119,14 +119,14 @@ class TestRaceLineOfLap:
 
 class TestCompareLapSelection:
     def _frames(self):
-        # 三圈，故意让「最后一圈」不是「最快圈」
-        return (make_lap_frames(1, 600, 180.0) + make_lap_frames(2, 600, 190.0)
-                + make_lap_frames(3, 600, 175.0))
+        # 每圈约 25 秒，达到完整圈门槛。同成绩按圈号选参考圈。
+        return (make_lap_frames(1, 1500, 180.0) + make_lap_frames(2, 1500, 190.0)
+                + make_lap_frames(3, 1500, 175.0))
 
     def test_default_unchanged(self):
         """不传参数时行为不变：参考=最快圈，对比=最后一圈。"""
         r = analyze_compare(self._frames())
-        assert r["ref_lap"] == 1        # 圈 1 距离最短 → 最快
+        assert r["ref_lap"] == 1        # 同成绩优先圈 1
         assert r["cur_lap"] == 3        # 最后一圈
 
     def test_explicit_cmp_lap(self):
@@ -150,7 +150,7 @@ class TestCompareLapSelection:
 
     def test_single_lap_keeps_same(self):
         """只有一圈时没有别的圈可退，保持原样而不是报错。"""
-        r = analyze_compare(make_lap_frames(1, 600, 180.0),
+        r = analyze_compare(make_lap_frames(1, 1500, 180.0),
                             ref_lap_no=1, cur_lap_no=1)
         assert r["ref_lap"] == r["cur_lap"] == 1
 

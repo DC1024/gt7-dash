@@ -81,6 +81,9 @@ def test_three_fastest_lap_paths_agree(dash, tmp_path):
     assert row["time_source"] == "official"
     assert row["total_s"] == pytest.approx(22.0)
     assert row["span_s"] == pytest.approx(40.0, abs=0.05)
+    assert not sec["reliable"] and sec["reason"] == "official_mismatch"
+    assert sec["theoretical_best_s"] is sec["potential_gain_s"] is None
+    assert not cmp_["time_diff"]["reliable"] and not cmp_["time_diff"]["grid"]
 
 
 def test_sector_reference_ignores_clock_jump_lap():

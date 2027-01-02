@@ -19,6 +19,7 @@
 - expose health and readback endpoints for deployment checks（`coach`）
 - ignore synthetic merge commits in PR checks（`changelog`）
 - declare ARG VERSION inside gobuild stage（`docker`）
+- 保护录制场次并修正实时遥测、圈速和能耗分析
 ### 文档
 - describe unified Coach endpoints and polling semantics（`api`）
 ### 工程

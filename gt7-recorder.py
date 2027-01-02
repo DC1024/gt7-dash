@@ -6,33 +6,13 @@ GT7 遥测接收服务（容器常驻版）
 
 在 Linux 服务器上常驻，监听 GT7 广播的 UDP 遥测，按场次落盘为 .jsonl。
 
-设计要点
---------
-1. **只用标准库**——容器不需要装一堆依赖，镜像可以做到 ~120MB。
-2. **自己解UDP 包**——不依赖 gttelemetry（Go 库）。原因见下方「为什么自己解」。
-3. **自动发现 PS5**——UDP 广播是无连接的，无法知道对端是谁。
-   用 PS5 的 Hello/Discovery 协议做反向探测。
-4. **掉线自动重连**——PS5 关机 / 进菜单 / 换场景都会停广播，
-   服务要能一直等，而不是退出。
-5. **增量落盘**——写 .jsonl 而不是 .gtz，方便后处理流式读取，
-   也不需要实现 Salsa20 加密。
-
-为什么自己解包而不用 gttelemetry
--------------------------------
-gttelemetry 是 Go 库，功能全（含 .gtz 回放），但：
-  - 需要在容器里装 Go 工具链，构建变重
-  - 它是为「实时显示」设计的，不做批量落盘
-本服务定位是**常驻采集 + 落盘**，用Python 标准库直接解更轻。
-代价是不支持 PlayStation 专属加密格式（见「已知限制」）。
-
-已知限制
---------
-- **不支持 Salsa20 加密的 GT7 格式**。GT7 有 Addendum2/3 等格式，
-  部分格式带 Salsa20 加密。本服务先按明文解，检测到加密会明确报错。
-  如果你的 PS5 强制加密，需要改用 zetetos/gt-telemetry 的 Go 版。
-  → 见 detect_encryption()，它会在日志里明确告诉你。
-- **不解 Addendum2/3 的全部字段**，只解复盘必需的核心字段。
-  完整字段解析请用 zetetos/gt-telemetry，然后读本服务落盘的 jsonl。
+接收与分场
+----------
+- 用 Python 标准库监听两个 UDP 端口，按批调用随包提供的 gt7-decrypt 辅助程序。
+- --ps5 auto 接受任意来源的有效遥测。指定 IP 后只接收该地址的遥测。
+- --probe 用已绑定的端口立即发送一轮心跳。收到有效遥测后才确认来源。
+- 回送心跳和无效数据不参与计时。暂停时的有效重复帧维持连接并跳过重复写入。
+- 断流超时或离开赛道后关闭旧场次，继续等待下一场。录制状态与实时状态分开保存。
 
 用法
 ----
@@ -54,12 +34,16 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import gt7_laps
+import gt7_storage as storage
 
 # 版本号唯一来源：gt7_version.py（与仪表盘共用）
 try:
@@ -85,6 +69,7 @@ except ImportError:                     # pragma: no cover - 单文件打包兜�
 #   · 症状：jsonl 有数据（走单包路径）但状态文件 latest 全 0
 PLAIN_MAGIC = b"0S7G"
 PLAIN_MAGIC_U32 = 0x47375330
+MIN_PACKET_BYTES = 296  # 最短的完整 A 包。不限制扩展布局的最大长度。
 
 # 端口
 PORT_HEARTBEAT = 33739# 格式 A：心跳 + 轮速/转速
@@ -117,11 +102,7 @@ POWERTRAIN_FUEL, POWERTRAIN_ELECTRIC, POWERTRAIN_KART = "fuel", "electric", "kar
 
 def classify_powertrain(gas_capacity: float) -> str:
     """按油箱容量判定动力类型。容差用 1e-3，避免浮点误差把卡丁车判成燃油。"""
-    if gas_capacity <= 1e-3:
-        return POWERTRAIN_ELECTRIC
-    if abs(gas_capacity - 5.0) <= 1e-3:
-        return POWERTRAIN_KART
-    return POWERTRAIN_FUEL
+    return gt7_laps.powertrain_of(gt7_laps.capacity_of(gas_capacity))
 
 
 # ---------------------------------------------------------------------------
@@ -154,6 +135,7 @@ class Session:
     def to_header(self) -> dict[str, Any]:
         return {
             "session_id": self.session_id,
+            "writer_protocol": 1,
             "started_at": self.started_at,
             "started_at_iso": datetime.fromtimestamp(
                 self.started_at, tz=timezone.utc
@@ -297,7 +279,12 @@ class TelemetrySample:
     #    （Gr.N 拉力车跑非铺装赛道）。字符是小写，别只按大写判断。
     surface: str | None = None
 
+    def energy_readings(self) -> tuple[float, float]:
+        """沿用 JSONL 的两位小数。实时和回放在加油门槛两侧必须看到相同读数。"""
+        return round(self.gas_level, 2), round(self.gas_capacity, 2)
+
     def to_json(self) -> dict[str, Any]:
+        level, capacity = self.energy_readings()
         return {
             "t": round(self.t, 4),
             "seq": self.seq,
@@ -334,8 +321,8 @@ class TelemetrySample:
             "laps_in_race": self.laps_in_race,
             "best_lap_ms": self.best_lap_ms,
             "last_lap_ms": self.last_lap_ms,
-            "gas_level": round(self.gas_level, 2),
-            "gas_capacity": round(self.gas_capacity, 2),
+            "gas_level": level,
+            "gas_capacity": capacity,
             "powertrain": self.powertrain,
             "energy_recovery": round(self.energy_recovery, 3),
             "throttle_filtered": round(self.throttle_filtered, 3),
@@ -499,9 +486,8 @@ class Decoder:
 
         # 3. 解析输出（一行一个明文或 FAIL）
         out: list[bytes | None] = []
-        for line in raw_out.split(b"\n"):
-            if not line:
-                continue
+        # 行号对应原包。保留中间的空行，避免下一帧借用上一帧的来源和时间。
+        for line in raw_out.splitlines():
             line = line.strip()
             if not line or line == b"FAIL":
                 out.append(None)
@@ -511,9 +497,6 @@ class Decoder:
                 except ValueError:
                     out.append(None)
 
-        fail = sum(1 for x in out if x is None)
-        if fail:
-            self.encrypted_packets_seen += fail
         while len(out) < n:
             out.append(None)
         return out[:n]
@@ -540,20 +523,25 @@ class Decoder:
         return len(data) >= 4 and data[:4] != PLAIN_MAGIC
 
     def decode(self, data: bytes, recv_time: float) -> TelemetrySample | None:
-        """解一帧。失败返回 None（已记录警告）。"""
-        if len(data) < 32:
-            return None
+        """与批量解码使用同一套校验与派生计算。"""
+        return self.decode_many([data], recv_time)[0]
 
-        # 已是明文（少数情况）
-        if data[:4] == PLAIN_MAGIC:
-            return self._decode_plain(data, recv_time)
-
-        # 加密 → 交给解密器
-        plain = self._decrypt_batch([data])[0]
-        if plain is None:
-            self.encrypted_packets_seen += 1
-            return None
-        return self._decode_plain(plain, recv_time)
+    def prepare_many(self, packets: list[bytes]) -> list[TelemetrySample | None]:
+        """一次准备所有候选包。无效包原位保留 None，不推进速度、时轴或布局。"""
+        pending = [p for p in packets if len(p) >= MIN_PACKET_BYTES and p[:4] != PLAIN_MAGIC]
+        plains = iter(self._decrypt_batch(pending)) if pending else iter(())
+        result = []
+        for packet in packets:
+            if len(packet) < MIN_PACKET_BYTES:
+                result.append(None)
+                continue
+            plain = packet if packet[:4] == PLAIN_MAGIC else next(plains, None)
+            if plain is None:
+                self.encrypted_packets_seen += 1
+                result.append(None)
+            else:
+                result.append(self._prepare_plain(plain))
+        return result
 
     def decode_many(
         self,
@@ -584,32 +572,8 @@ class Decoder:
                     len(packets) - len(tlist)
                 )
 
-        # 分出明文和密文
-        need_decrypt = [p for p in packets if p[:4] != PLAIN_MAGIC]
-        plains = self._decrypt_batch(need_decrypt) if need_decrypt else []
-
-        results: list[TelemetrySample | None] = []
-        pi = 0
-        for idx, p in enumerate(packets):
-            ts = tlist[idx]
-            if p[:4] == PLAIN_MAGIC:
-                try:
-                    results.append(self._decode_plain(p, ts))
-                except Exception:
-                    results.append(None)
-            else:
-                plain = plains[pi] if pi < len(plains) else None
-                pi += 1
-                if plain is None:
-                    self.encrypted_packets_seen += 1
-                    results.append(None)
-                else:
-                    try:
-                        results.append(self._decode_plain(plain, ts))
-                    except Exception:
-                        self.decode_errors += 1
-                        results.append(None)
-        return results
+        return [self.finish_sample(sample, t) if sample is not None else None
+                for sample, t in zip(self.prepare_many(packets), tlist)]
 
     def _looks_encrypted(self, data: bytes) -> bool:
         """
@@ -644,6 +608,22 @@ class Decoder:
     # -- 明文解码 ---------------------------------------------------------
 
     def _decode_plain(self, data: bytes, recv_time: float) -> TelemetrySample | None:
+        sample = self._prepare_plain(data)
+        return self.finish_sample(sample, recv_time) if sample is not None else None
+
+    def _prepare_plain(self, data: bytes) -> TelemetrySample | None:
+        try:
+            sample = self._parse_plain(data)
+        except (struct.error, IndexError, ValueError) as exc:
+            self.decode_errors += 1
+            self.last_warn = f"字段解析失败: {exc}"
+            return None
+        if sample is None:
+            self.not_telemetry_packets += 1
+        return sample
+
+    @staticmethod
+    def _parse_plain(data: bytes) -> TelemetrySample | None:
         """
         明文包解码 —— 字段偏移表来自 **InvoGT**（商业成熟软件，权威参考）。
 
@@ -679,7 +659,7 @@ class Decoder:
             这意味着赛道定位（最近邻匹配）从第一帧就能用，不必等几秒攒轨迹
         """
         n = len(data)
-        if n < 0x9A:            # 至少要覆盖到 brake(0x92)+1
+        if n < MIN_PACKET_BYTES:
             return None
 
         f32 = lambda o: struct.unpack_from("<f", data, o)[0]
@@ -687,278 +667,285 @@ class Decoder:
         u32 = lambda o: struct.unpack_from("<I", data, o)[0]
         f3 = lambda o: list(struct.unpack_from("<3f", data, o))
 
-        try:
-            magic = u32(0)
-            if magic != PLAIN_MAGIC_U32:
-                self.not_telemetry_packets += 1
-                return None
-
-            position = f3(0x04)
-            velocity = f3(0x10)
-            engine_rpm = f32(0x3C)
-            pack_id = u32(0x70)
-            lap_count = u16(0x74)
-            laps_in_race = u16(0x76)
-            best_lap = u32(0x78)
-            last_lap = u32(0x7C)
-            flags = u16(0x8E)
-
-            # 🔴 过滤「空壳包」—— 实测发现的关键问题
-            #
-            # PS5 在 33740 上除了遥测包，还会发**另一种数据包**：
-            # 它同样能通过 Salsa20 解密、magic 也是 0x47375330，
-            # 但内容几乎全 0（lap=0xFFFF、坐标 0、胎温 0、flags=0）。
-            # 实测占比约 39%（抽样 1508 帧里有 576 帧是这种）。
-            #
-            # 危害：它会让状态文件的 `latest` 变成全 0，
-            #       仪表盘就显示「采集中但数值一动不动」——
-            #       而 jsonl 里的真实数据其实是对的（速度 134km/h）。
-            #       这个 bug 极隐蔽：落盘数据对、界面却不动。
-            #
-            # 判据：真实遥测包至少要有实质数据。
-            #       速度/转速/坐标/flags 全为 0 → 判为非遥测包。
-            if (
-                f32(0x4C) == 0.0# metersPerSecond
-                and engine_rpm == 0.0
-                and position == [0.0, 0.0, 0.0]
-                and flags == 0
-            ):
-                self.not_telemetry_packets += 1
-                return None
-
-            gear_byte = data[0x90]
-            gear = gear_byte & 0x0F          # 低 4 位 = 当前档
-            suggested = gear_byte >> 4        # 高 4 位 = 建议档
-
-            throttle = data[0x91] / 255.0
-            brake = data[0x92] / 255.0
-
-            tyre_temp = [
-                f32(0x60), f32(0x64), f32(0x68), f32(0x6C),
-            ] if n >= 0x70 else [0.0] * 4
-
-            # 0xA4~0xB0：四轮角速度，**单位是 rad/s**（不是 rev/s）。
-            # 判定依据：gt7analysis 用自由滚动帧做 R = Σ(v·ω)/Σ(ω²) 自标定，
-            # 实测前后轴 0.339 / 0.344 m —— 赛车轮胎的正常量级；
-            # 若这里是 rev/s，倒推半径会是 0.05 m。
-            wheel_revs = [
-                f32(0xA4), f32(0xA8), f32(0xAC), f32(0xB0),
-            ] if n >= 0xB4 else [0.0] * 4
-
-            susp = [
-                f32(0xD0), f32(0xCC), f32(0xC8), f32(0xC4),
-            ] if n >= 0xD4 else [0.0] * 4
-            # 注意：InvoGT 顺序是 RR,RL,FR,FL，我改成 FL,FR,RL,RR 统一
-
-            speed_ms = f32(0x4C)
-            speed_kph = speed_ms * 3.6
-
-            # —— 游戏直接给的加速度（格式 B/C 才有，A 包没有）——
-            # 有就直接用，别再用差分：速度量化是 0.1 m/s，16ms 一帧，
-            # 差分出来的噪声有 6 m/s²（0.6g）量级，只能靠一阶低通压，
-            # 压完必然滞后。这两个是游戏算好的，没有这个问题。
-            sway = f32(0x130) if n >= 0x134 else None
-            surge = f32(0x138) if n >= 0x13C else None
-            steer_wheel = f32(0x128) if n >= 0x12C else None
-
-            # G 力：格式 A 没有直接字段，用**速度矢量差分**算
-            #
-            # 原理：a = Δv / Δt，再按速度方向拆成纵向/横向：
-            #   · 纵向 = a 在速度方向上的投影（加速/刹车）
-            #   · 横向 = a 垂直于速度方向的分量（过弯离心）
-            # 过弯时速度矢量旋转 → Δv 垂直于速度 → 正好体现为横向 G，
-            # 所以这个方法能正确反映弯道 G 力。
-            #
-            # 单位换算：m/s² ÷ 9.81 = g
-            g_force = [0.0, 0.0, 0.0]
-            if sway is not None and surge is not None:
-                # 首选：游戏直接给的加速度。符号要对齐既有口径，否则 G 力球
-                # 会左右反着摇：
-                #   · surge 正 = 加速  → 与 g_force[0] 同号，直接用
-                #   · sway  正 = 右转  → g_force[1] 的口径是「正 = 左转」，取负
-                g_force = [round(surge / 9.80665, 3),
-                           round(-sway / 9.80665, 3), 0.0]
-                self._last_g = [g_force[0], g_force[1]]
-            elif self._last_vel is not None:
-                dt = recv_time - self._last_t
-                # 间隔要在合理范围：太短噪声大，太长（掉帧/暂停）无意义
-                if 0.001 < dt < 0.5:
-                    dv = [velocity[i] - self._last_vel[i] for i in range(3)]
-                    acc = [x / dt for x in dv]# m/s²
-                    v0 = self._last_vel
-                    vmag = math.sqrt(sum(x * x for x in v0))
-                    if vmag > 1.0:      # 低速时方向不可靠，跳过
-                        u = [x / vmag for x in v0]
-                        a_long = sum(acc[i] * u[i] for i in range(3))
-
-                        # 横向：必须取**带符号**的值，否则仪表盘的 G 力球
-                        # 只会朝一侧偏、不会左右摇。
-                        #
-                        # 做法：在水平面内取一个垂直于速度方向的基向量
-                        #   perp = up × u    (up = (0,1,0))
-                        #        = (u_z, 0, -u_x)，再归一化
-                        # 把加速度投影到 perp 上就得到有正负的横向分量。
-                        # 符号已实测确定（2026-10-23，10749 帧真实 C 包）：
-                        # GT7 是**右手系**（corr(dθ/dt, ω_y) = −0.93），
-                        # 而 perp = up × u 在右手系里指向**左侧**，
-                        # 所以 **横向 G 为正 = 左转**。
-                        # 独立验证：左转时右侧两轮走外圈、轮速更快，
-                        # corr(横向 G, 右轮速−左轮速) = +0.40。
-                        # 🔴 仪表盘的 G 力球把正值画在**右边**（离心方向），
-                        #    所以"左转球往右漂"是对的，别去翻这个符号。
-                        px, pz = u[2], -u[0]
-                        pmag = math.hypot(px, pz)
-                        if pmag > 1e-6:
-                            a_lat = acc[0] * (px / pmag) + acc[2] * (pz / pmag)
-                        else:
-                            a_lat = 0.0
-
-                        # 限幅：真实赛车峰值约 3~4g，超过 6g 必是噪声
-                        gl = max(-6.0, min(6.0, a_long / 9.81))
-                        gt = max(-6.0, min(6.0, a_lat / 9.81))
-                        # 一阶低通：遥测速度有量化噪声，裸差分会有尖刺
-                        if self._last_g is not None:
-                            al = 0.45
-                            gl = al * gl + (1 - al) * self._last_g[0]
-                            gt = al * gt + (1 - al) * self._last_g[1]
-                        g_force = [round(gl, 3), round(gt, 3), 0.0]
-                        self._last_g = [gl, gt]
-            self._last_vel = list(velocity)
-            self._last_t = recv_time
-
-            # flags 里有 CarOnTrack 标志，比用速度判断「是否在跑」可靠得多
-            car_on_track = bool(flags & 0x01)
-
-            # 包类型按**实际长度**推断，而不是一律记 "A"。
-            # 心跳切到 B / ~ 后包会变长（316 / 344），状态文件里显示真实类型
-            # 便于确认 PS5 是否真的按我们请求的类型发包（协议改动排查用）。
-            # 🔴 C 包（368B）必须**先判**：368 >= 0x148(328)，否则会被当成 `~`，
-            #    然后按 ~ 的偏移去读 energy_recovery / throttleFiltered ——
-            #    那些偏移在 C 包里是完全不同的字段，会产出"看起来合理的假数字"，
-            #    而且 layout 显示成 "~"，一切正常，根本发现不了。
-            if n >= 0x170:              # 368 = 格式 C（GT7 1.68+）
-                pkt_layout = "C"
-            elif n >= 0x148:
-                pkt_layout = "~"
-            elif n >= 0x130:
-                pkt_layout = "B"
-            else:
-                pkt_layout = "A"
-            self.last_layout = pkt_layout
-            self.frames_by_layout[pkt_layout] = (
-                self.frames_by_layout.get(pkt_layout, 0) + 1)
-
-            return TelemetrySample(
-                t=recv_time,
-                seq=pack_id,
-                speed_kph=speed_kph,
-                rpm=engine_rpm,
-                gear=gear,
-                # InvoGT 的 position 是 [x, y, z]，GT7 坐标系 z 为负
-                # 我沿用旧字段名：car_x=x, car_z=z（y 是高度，用不上）
-                car_x=position[0],
-                car_z=position[2],
-                car_y=position[1],
-                lap=lap_count,
-                throttle=throttle,
-                brake=brake,
-                # abs()：丢掉倒挡的负号。别"修"——滑移率里的 v 是速率（倒车也
-                # 是正的），带符号的 ω 会在倒车帧算出 −200% 的假抱死。
-                wheel_rads=[abs(r) for r in wheel_revs],
-                wheel_revs=wheel_revs,
-                tyre_temp=tyre_temp,
-                susp_height=susp,
-                g_force=g_force,
-                # ★ 格式 A 就带 position，复盘/超车功能从第一帧可用
-                has_coords=True,
-                layout=pkt_layout,
-                # 附加字段
-                velocity=velocity,
-                suggested_gear=suggested,
-                flags=flags,
-                car_on_track=car_on_track,
-                paused=bool(flags & 0x02),
-                loading=bool(flags & 0x04),
-                in_gear=bool(flags & 0x08),
-                hand_brake=bool(flags & 0x40),
-                laps_in_race=laps_in_race,
-                best_lap_ms=best_lap if best_lap != 0xFFFFFFFF else None,
-                last_lap_ms=last_lap if last_lap != 0xFFFFFFFF else None,
-                gas_level=f32(0x44) if n >= 0x48 else 0.0,
-                gas_capacity=f32(0x48) if n >= 0x4C else 0.0,
-                powertrain=classify_powertrain(
-                    f32(0x48) if n >= 0x4C else 0.0),
-                # 能量回收 / 滤波输入：**只在扩展包（~）里有真实值**。
-                #
-                # 🔴 格式 A 的 0x128 之后就结束了（296 字节），按扩展偏移读 A 包
-                #    是越界；而 0x128.. 这段在 A 里是轮速/胎径等，语义完全不同，
-                #    绝不能张冠李戴。所以这里用包长严格守门：
-                #      A = 296B、B = 316B（+5 float 运动数据）、~ = 344B、C = 368B
-                # A3 已结案：B 包那 5 个 float 不用单独支持 —— **C 包里也有**
-                #   （11436 帧 B 与 21175 帧 C 对拍，数值分布一致）。
-                #   sway/surge 已在上面的 g_force 里用上了。
-                #
-                # ⚠️ 扩展段布局来自社区逆向，两大来源有 4 字节分歧
-                #    （MacManley/gt7-udp 有 torqueVectors，RaceCrewAI/gt-telem 没有），
-                #    且文档自我标注「仍在研究中」。这里采用 MacManley 的
-                #    C++ 结构体布局（偏移可逐字段推导，且最新仍在维护）：
-                #      0x13C throttleFiltered(u8)  0x13D brakeFiltered(u8)
-                #      0x13E u8  0x13F u8
-                #      0x140 torqueVectors(f32)    0x144 energyRecovery(f32)
-                #      0x148 unknown(f32)
-                #    默认心跳是 "A"→ 这段恒为 0；只有显式 --packet-type ~ 才有值。
-                #
-                # TODO(A8): 以上三个字段**没有用真机数据验证过**，而且现在看
-                #   基本用不上了 —— 2026-10-22 抓到 11945 个真实 `~` 包：
-                #     · 长度确认是 **344B**（本文件早先写 332 是错的）；
-                #     · 但用任何已知 nonce 规则都**解不开**（见 tools/brute_tilde.py：
-                #       IV 偏移 0…336 × 16 个 mask × 两种 nonce 顺序 × 密文起始
-                #       0/4/8 全扫，magic 零命中）。它换了 key 或 nonce 来源。
-                #     · 收益只有 energyRecovery（混动/电车才非 0）+ throttleFiltered，
-                #       实测那台 GR1 燃油车全程恒 0 → 不值得继续啃。
-                #   所以 `--packet-type ~` 目前等于「收得到、解不开」，别指望有数。
-                energy_recovery=f32(0x144) if n >= 0x148 else 0.0,
-                # —— 格式 C 独有（368B）——
-                # 用包长守门：A/B/~ 包读到的是别的字段，绝不能张冠李戴。
-                steer_angle_l=f32(0x160) if n >= 0x164 else None,
-                steer_angle_r=f32(0x164) if n >= 0x168 else None,
-                wheel_base=f32(0x168) if n >= 0x16C else None,
-                car_category=(
-                    (data[0x16C:0x170].split(b"\x00")[0]
-                     .decode("ascii", "replace") or None)
-                    if n >= 0x170 else None),
-                # 0x158：四轮路面材质，**4 个 ASCII 字符**（FL/FR/RL/RR）。
-                # 社区文档写的是 int32[4]，照那个扫永远对不上 —— 见 dataclass 注释。
-                surface=(
-                    data[0x158:0x15C].decode("ascii", "replace")
-                    if n >= 0x15C else None),
-                # —— 格式 B/C 共有 ——
-                sway=sway,
-                surge=surge,
-                steer_wheel=steer_wheel,
-                throttle_filtered=(data[0x13C] / 255.0) if n >= 0x13D else 0.0,
-                brake_filtered=(data[0x13D] / 255.0) if n >= 0x13E else 0.0,
-                car_code=u32(0x124) if n >= 0x128 else 0,
-                turbo_boost=f32(0x50) if n >= 0x54 else 0.0,
-                # 引擎健康（float32，同一段连续布局）
-                oil_pressure=f32(0x54) if n >= 0x58 else 0.0,
-                water_temp=f32(0x58) if n >= 0x5C else 0.0,
-                oil_temp=f32(0x5C) if n >= 0x60 else 0.0,
-                body_height=f32(0x38) if n >= 0x3C else 0.0,
-                # 比赛信息（0x80 时钟 u32 / 0x84 发车位 u16 / 0x86 车数 u16）
-                time_of_day=u32(0x80) if n >= 0x84 else 0,
-                quali_pos=u16(0x84) if n >= 0x86 else 0,
-                num_cars=u16(0x86) if n >= 0x88 else 0,
-                # 换挡提示转速（u16，单位 rpm）
-                min_alert_rpm=float(u16(0x88)) if n >= 0x8A else 0.0,
-                max_alert_rpm=float(u16(0x8A)) if n >= 0x8C else 0.0,
-            )
-
-        except (struct.error, IndexError, ValueError) as e:
-            self.decode_errors += 1
-            self.last_warn = f"字段解析失败: {e}"
+        magic = u32(0)
+        if magic != PLAIN_MAGIC_U32:
             return None
 
+        position = f3(0x04)
+        velocity = f3(0x10)
+        engine_rpm = f32(0x3C)
+        pack_id = u32(0x70)
+        lap_count = u16(0x74)
+        laps_in_race = u16(0x76)
+        best_lap = u32(0x78)
+        last_lap = u32(0x7C)
+        flags = u16(0x8E)
+
+        # 🔴 过滤「空壳包」—— 实测发现的关键问题
+        #
+        # PS5 在 33740 上除了遥测包，还会发**另一种数据包**：
+        # 它同样能通过 Salsa20 解密、magic 也是 0x47375330，
+        # 但内容几乎全 0（lap=0xFFFF、坐标 0、胎温 0、flags=0）。
+        # 实测占比约 39%（抽样 1508 帧里有 576 帧是这种）。
+        #
+        # 危害：它会让状态文件的 `latest` 变成全 0，
+        #       仪表盘就显示「采集中但数值一动不动」——
+        #       而 jsonl 里的真实数据其实是对的（速度 134km/h）。
+        #       这个 bug 极隐蔽：落盘数据对、界面却不动。
+        #
+        # 判据：真实遥测包至少要有实质数据。
+        #       速度/转速/坐标/flags 全为 0 → 判为非遥测包。
+        if (
+            f32(0x4C) == 0.0# metersPerSecond
+            and engine_rpm == 0.0
+            and position == [0.0, 0.0, 0.0]
+            and flags == 0
+        ):
+            return None
+
+        gear_byte = data[0x90]
+        gear = gear_byte & 0x0F          # 低 4 位 = 当前档
+        suggested = gear_byte >> 4        # 高 4 位 = 建议档
+
+        throttle = data[0x91] / 255.0
+        brake = data[0x92] / 255.0
+
+        tyre_temp = [
+            f32(0x60), f32(0x64), f32(0x68), f32(0x6C),
+        ] if n >= 0x70 else [0.0] * 4
+
+        # 0xA4~0xB0：四轮角速度，**单位是 rad/s**（不是 rev/s）。
+        # 判定依据：gt7analysis 用自由滚动帧做 R = Σ(v·ω)/Σ(ω²) 自标定，
+        # 实测前后轴 0.339 / 0.344 m —— 赛车轮胎的正常量级；
+        # 若这里是 rev/s，倒推半径会是 0.05 m。
+        wheel_revs = [
+            f32(0xA4), f32(0xA8), f32(0xAC), f32(0xB0),
+        ] if n >= 0xB4 else [0.0] * 4
+
+        susp = [
+            f32(0xD0), f32(0xCC), f32(0xC8), f32(0xC4),
+        ] if n >= 0xD4 else [0.0] * 4
+        # 注意：InvoGT 顺序是 RR,RL,FR,FL，我改成 FL,FR,RL,RR 统一
+
+        speed_ms = f32(0x4C)
+        speed_kph = speed_ms * 3.6
+
+        # —— 游戏直接给的加速度（格式 B/C 才有，A 包没有）——
+        # 有就直接用，别再用差分：速度量化是 0.1 m/s，16ms 一帧，
+        # 差分出来的噪声有 6 m/s²（0.6g）量级，只能靠一阶低通压，
+        # 压完必然滞后。这两个是游戏算好的，没有这个问题。
+        sway = f32(0x130) if n >= 0x134 else None
+        surge = f32(0x138) if n >= 0x13C else None
+        steer_wheel = f32(0x128) if n >= 0x12C else None
+
+        # flags 里有 CarOnTrack 标志，比用速度判断「是否在跑」可靠得多
+        car_on_track = bool(flags & 0x01)
+
+        # 包类型按**实际长度**推断，而不是一律记 "A"。
+        # 心跳切到 B / ~ 后包会变长（316 / 344），状态文件里显示真实类型
+        # 便于确认 PS5 是否真的按我们请求的类型发包（协议改动排查用）。
+        # 🔴 C 包（368B）必须**先判**：368 >= 0x148(328)，否则会被当成 `~`，
+        #    然后按 ~ 的偏移去读 energy_recovery / throttleFiltered ——
+        #    那些偏移在 C 包里是完全不同的字段，会产出"看起来合理的假数字"，
+        #    而且 layout 显示成 "~"，一切正常，根本发现不了。
+        if n >= 0x170:              # 368 = 格式 C（GT7 1.68+）
+            pkt_layout = "C"
+        elif n >= 0x148:
+            pkt_layout = "~"
+        elif n >= 0x130:
+            pkt_layout = "B"
+        else:
+            pkt_layout = "A"
+        sample = TelemetrySample(
+            t=0.0,
+            seq=pack_id,
+            speed_kph=speed_kph,
+            rpm=engine_rpm,
+            gear=gear,
+            # InvoGT 的 position 是 [x, y, z]，GT7 坐标系 z 为负
+            # 我沿用旧字段名：car_x=x, car_z=z（y 是高度，用不上）
+            car_x=position[0],
+            car_z=position[2],
+            car_y=position[1],
+            lap=lap_count,
+            throttle=throttle,
+            brake=brake,
+            # abs()：丢掉倒挡的负号。别"修"——滑移率里的 v 是速率（倒车也
+            # 是正的），带符号的 ω 会在倒车帧算出 −200% 的假抱死。
+            wheel_rads=[abs(r) for r in wheel_revs],
+            wheel_revs=wheel_revs,
+            tyre_temp=tyre_temp,
+            susp_height=susp,
+            # ★ 格式 A 就带 position，复盘/超车功能从第一帧可用
+            has_coords=True,
+            layout=pkt_layout,
+            # 附加字段
+            velocity=velocity,
+            suggested_gear=suggested,
+            flags=flags,
+            car_on_track=car_on_track,
+            paused=bool(flags & 0x02),
+            loading=bool(flags & 0x04),
+            in_gear=bool(flags & 0x08),
+            hand_brake=bool(flags & 0x40),
+            laps_in_race=laps_in_race,
+            best_lap_ms=best_lap if best_lap != 0xFFFFFFFF else None,
+            last_lap_ms=last_lap if last_lap != 0xFFFFFFFF else None,
+            gas_level=f32(0x44) if n >= 0x48 else 0.0,
+            gas_capacity=f32(0x48) if n >= 0x4C else 0.0,
+            powertrain=classify_powertrain(
+                f32(0x48) if n >= 0x4C else 0.0),
+            # 能量回收 / 滤波输入：**只在扩展包（~）里有真实值**。
+            #
+            # 🔴 格式 A 的 0x128 之后就结束了（296 字节），按扩展偏移读 A 包
+            #    是越界；而 0x128.. 这段在 A 里是轮速/胎径等，语义完全不同，
+            #    绝不能张冠李戴。所以这里用包长严格守门：
+            #      A = 296B、B = 316B（+5 float 运动数据）、~ = 344B、C = 368B
+            # A3 已结案：B 包那 5 个 float 不用单独支持 —— **C 包里也有**
+            #   （11436 帧 B 与 21175 帧 C 对拍，数值分布一致）。
+            #   sway/surge 已在上面的 g_force 里用上了。
+            #
+            # ⚠️ 扩展段布局来自社区逆向，两大来源有 4 字节分歧
+            #    （MacManley/gt7-udp 有 torqueVectors，RaceCrewAI/gt-telem 没有），
+            #    且文档自我标注「仍在研究中」。这里采用 MacManley 的
+            #    C++ 结构体布局（偏移可逐字段推导，且最新仍在维护）：
+            #      0x13C throttleFiltered(u8)  0x13D brakeFiltered(u8)
+            #      0x13E u8  0x13F u8
+            #      0x140 torqueVectors(f32)    0x144 energyRecovery(f32)
+            #      0x148 unknown(f32)
+            #    默认心跳是 "A"→ 这段恒为 0；只有显式 --packet-type ~ 才有值。
+            #
+            # TODO(A8): 以上三个字段**没有用真机数据验证过**，而且现在看
+            #   基本用不上了 —— 2026-10-22 抓到 11945 个真实 `~` 包：
+            #     · 长度确认是 **344B**（本文件早先写 332 是错的）；
+            #     · 但用任何已知 nonce 规则都**解不开**（见 tools/brute_tilde.py：
+            #       IV 偏移 0…336 × 16 个 mask × 两种 nonce 顺序 × 密文起始
+            #       0/4/8 全扫，magic 零命中）。它换了 key 或 nonce 来源。
+            #     · 收益只有 energyRecovery（混动/电车才非 0）+ throttleFiltered，
+            #       实测那台 GR1 燃油车全程恒 0 → 不值得继续啃。
+            #   所以 `--packet-type ~` 目前等于「收得到、解不开」，别指望有数。
+            energy_recovery=f32(0x144) if n >= 0x148 else 0.0,
+            # —— 格式 C 独有（368B）——
+            # 用包长守门：A/B/~ 包读到的是别的字段，绝不能张冠李戴。
+            steer_angle_l=f32(0x160) if n >= 0x164 else None,
+            steer_angle_r=f32(0x164) if n >= 0x168 else None,
+            wheel_base=f32(0x168) if n >= 0x16C else None,
+            car_category=(
+                (data[0x16C:0x170].split(b"\x00")[0]
+                 .decode("ascii", "replace") or None)
+                if n >= 0x170 else None),
+            # 0x158：四轮路面材质，**4 个 ASCII 字符**（FL/FR/RL/RR）。
+            # 社区文档写的是 int32[4]，照那个扫永远对不上 —— 见 dataclass 注释。
+            surface=(
+                data[0x158:0x15C].decode("ascii", "replace")
+                if n >= 0x15C else None),
+            # —— 格式 B/C 共有 ——
+            sway=sway,
+            surge=surge,
+            steer_wheel=steer_wheel,
+            throttle_filtered=(data[0x13C] / 255.0) if n >= 0x13D else 0.0,
+            brake_filtered=(data[0x13D] / 255.0) if n >= 0x13E else 0.0,
+            car_code=u32(0x124) if n >= 0x128 else 0,
+            turbo_boost=f32(0x50) if n >= 0x54 else 0.0,
+            # 引擎健康（float32，同一段连续布局）
+            oil_pressure=f32(0x54) if n >= 0x58 else 0.0,
+            water_temp=f32(0x58) if n >= 0x5C else 0.0,
+            oil_temp=f32(0x5C) if n >= 0x60 else 0.0,
+            body_height=f32(0x38) if n >= 0x3C else 0.0,
+            # 比赛信息（0x80 时钟 u32 / 0x84 发车位 u16 / 0x86 车数 u16）
+            time_of_day=u32(0x80) if n >= 0x84 else 0,
+            quali_pos=u16(0x84) if n >= 0x86 else 0,
+            num_cars=u16(0x86) if n >= 0x88 else 0,
+            # 换挡提示转速（u16，单位 rpm）
+            min_alert_rpm=float(u16(0x88)) if n >= 0x8A else 0.0,
+            max_alert_rpm=float(u16(0x8A)) if n >= 0x8C else 0.0,
+        )
+
+        # 非有限字段不能进入差分、状态 JSON 或永久录制文件。
+        for value in vars(sample).values():
+            if isinstance(value, float) and not math.isfinite(value):
+                return None
+            if isinstance(value, list) and not all(map(math.isfinite, value)):
+                return None
+        return sample
+
+    def reset_motion(self) -> None:
+        self._last_t = 0.0
+        self._last_vel = None
+        self._last_g = None
+
+    def finish_sample(self, sample: TelemetrySample, recv_time: float) -> TelemetrySample:
+        """仅接受已验证的样本，按重建时间顺序计算速度差分并更新状态。"""
+        velocity, sway, surge = sample.velocity, sample.sway, sample.surge
+        # G 力：格式 A 没有直接字段，用**速度矢量差分**算
+        #
+        # 原理：a = Δv / Δt，再按速度方向拆成纵向/横向：
+        #   · 纵向 = a 在速度方向上的投影（加速/刹车）
+        #   · 横向 = a 垂直于速度方向的分量（过弯离心）
+        # 过弯时速度矢量旋转 → Δv 垂直于速度 → 正好体现为横向 G，
+        # 所以这个方法能正确反映弯道 G 力。
+        #
+        # 单位换算：m/s² ÷ 9.81 = g
+        g_force = [0.0, 0.0, 0.0]
+        if sway is not None and surge is not None:
+            # 首选：游戏直接给的加速度。符号要对齐既有口径，否则 G 力球
+            # 会左右反着摇：
+            #   · surge 正 = 加速  → 与 g_force[0] 同号，直接用
+            #   · sway  正 = 右转  → g_force[1] 的口径是「正 = 左转」，取负
+            g_force = [round(surge / 9.80665, 3),
+                       round(-sway / 9.80665, 3), 0.0]
+            self._last_g = [g_force[0], g_force[1]]
+        elif self._last_vel is not None:
+            dt = recv_time - self._last_t
+            # 间隔要在合理范围：太短噪声大，太长（掉帧/暂停）无意义
+            if 0.001 < dt < 0.5:
+                dv = [velocity[i] - self._last_vel[i] for i in range(3)]
+                acc = [x / dt for x in dv]# m/s²
+                v0 = self._last_vel
+                vmag = math.sqrt(sum(x * x for x in v0))
+                if vmag > 1.0:      # 低速时方向不可靠，跳过
+                    u = [x / vmag for x in v0]
+                    a_long = sum(acc[i] * u[i] for i in range(3))
+
+                    # 横向：必须取**带符号**的值，否则仪表盘的 G 力球
+                    # 只会朝一侧偏、不会左右摇。
+                    #
+                    # 做法：在水平面内取一个垂直于速度方向的基向量
+                    #   perp = up × u    (up = (0,1,0))
+                    #        = (u_z, 0, -u_x)，再归一化
+                    # 把加速度投影到 perp 上就得到有正负的横向分量。
+                    # 符号已实测确定（2026-10-23，10749 帧真实 C 包）：
+                    # GT7 是**右手系**（corr(dθ/dt, ω_y) = −0.93），
+                    # 而 perp = up × u 在右手系里指向**左侧**，
+                    # 所以 **横向 G 为正 = 左转**。
+                    # 独立验证：左转时右侧两轮走外圈、轮速更快，
+                    # corr(横向 G, 右轮速−左轮速) = +0.40。
+                    # 🔴 仪表盘的 G 力球把正值画在**右边**（离心方向），
+                    #    所以"左转球往右漂"是对的，别去翻这个符号。
+                    px, pz = u[2], -u[0]
+                    pmag = math.hypot(px, pz)
+                    if pmag > 1e-6:
+                        a_lat = acc[0] * (px / pmag) + acc[2] * (pz / pmag)
+                    else:
+                        a_lat = 0.0
+
+                    # 限幅：真实赛车峰值约 3~4g，超过 6g 必是噪声
+                    gl = max(-6.0, min(6.0, a_long / 9.81))
+                    gt = max(-6.0, min(6.0, a_lat / 9.81))
+                    # 一阶低通：遥测速度有量化噪声，裸差分会有尖刺
+                    if self._last_g is not None:
+                        al = 0.45
+                        gl = al * gl + (1 - al) * self._last_g[0]
+                        gt = al * gt + (1 - al) * self._last_g[1]
+                    g_force = [round(gl, 3), round(gt, 3), 0.0]
+                    self._last_g = [gl, gt]
+        self._last_vel = list(velocity)
+        self._last_t = recv_time
+        sample.t = recv_time
+        sample.g_force = g_force
+        self.last_layout = sample.layout
+        self.frames_by_layout[sample.layout] = self.frames_by_layout.get(sample.layout, 0) + 1
+        return sample
 
 
 class SessionWriter:
@@ -969,19 +956,45 @@ class SessionWriter:
         self.outdir = outdir
         self.outdir.mkdir(parents=True, exist_ok=True)
 
-        safe_circuit = (session.circuit or "unknown").replace("/", "-").replace(" ", "_")
+        circuit = (session.circuit or "unknown").replace("/", "-").replace("\\", "-").replace(" ", "_")
         stamp = datetime.fromtimestamp(session.started_at).strftime("%Y%m%d_%H%M%S")
-        self.path = outdir / f"{stamp}_{safe_circuit}_{session.session_id[:8]}.jsonl"
-
-        self.fh = self.path.open("w", encoding="utf-8", buffering=1)
-        self.fh.write(json.dumps(session.to_header(), ensure_ascii=False) + "\n")
+        self._lease = storage.writer_lock(outdir)
+        try:
+            state, stream = storage.begin_recording(
+                outdir, f"{stamp}_{circuit}", session.to_header())
+        except BaseException:
+            self._lease.close()
+            raise
+        self._state = state
+        self.fh = stream
+        self.path = state.path(outdir)
+        self.session.session_id = state.session_id
+        self._failed = False
+        self._next_check = time.monotonic() + 30
         print(f"[recorder] 落盘 -> {self.path}", flush=True)
 
     def write(self, sample: TelemetrySample) -> None:
-        self.fh.write(json.dumps(sample.to_json(), ensure_ascii=False) + "\n")
+        if time.monotonic() >= self._next_check:
+            self._next_check = time.monotonic() + 30
+            if storage.inspect_session(self.outdir, self.path) != self._state:
+                print(f"[recorder] 场次状态丢失或变化，继续录制，结束后请离线核验 {self.path}",
+                      flush=True)
+        try:
+            self.fh.write(json.dumps(sample.to_json(), ensure_ascii=False) + "\n")
+        except OSError:
+            self._failed = True
+            raise
 
     def close(self) -> None:
-        self.fh.close()
+        if self._lease.closed:
+            return
+        try:
+            if self._failed:
+                self.fh.close()
+                raise storage.StorageError("write_failed", "场次写入中断，未确认关闭")
+            storage.seal_recording(self.outdir, self._state, self.fh)
+        finally:
+            self._lease.close()
         laps = sorted(self.session.laps_seen)
         if self.session.recording_started and self.session.sample_count > 0:
             print(
@@ -1003,12 +1016,22 @@ class SessionWriter:
 # 主服务
 # ---------------------------------------------------------------------------
 
+@dataclass(frozen=True, slots=True)
+class Datagram:
+    data: bytes
+    source: str
+    port: int
+    wall: float
+    mono: float
+
+
 class Recorder:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.decoder = Decoder()
         self.session: Session | None = None
         self.writer: SessionWriter | None = None
+        self._retry_writer_at = 0.0
         self.running = True
         self.last_warn_at = 0.0
         self._status_buf: deque[dict[str, Any]] = deque(maxlen=600)
@@ -1020,6 +1043,7 @@ class Recorder:
         self._logged_other_ip = False
         # 状态文件上次写入时间（用于节流）
         self._last_status_write = 0.0
+        self._status_sample: TelemetrySample | None = None
         # 本场发车位（开跑瞬间快照）。
         # 🔴 0x84 的 quali_pos 在比赛进行中会变成**当前名次**（随排名实时变），
         #    只在「正式开始采集」那一刻它才是真正的发车位 —— 过期作废。
@@ -1035,6 +1059,7 @@ class Recorder:
         # 每帧一个单调序号：仪表盘按它去重/续接，不必每次重发 600 帧。
         # 只在**数据帧**（非重复帧）上递增，暂停时序号不动。
         self._frame_seq = 0
+        self._history_session_id: str | None = None
         # 最近一次收到包（含被去重丢弃的重复帧）的时刻。
         # 与 payload["t"]（数据时刻）分开：暂停时 t 不动，但它仍在涨，
         # 仪表盘据此判「PS5 还在发」而不是「数据变了」。
@@ -1045,6 +1070,7 @@ class Recorder:
         self._status_writes = 0
         # 上一批包的**处理结束**时刻：批内时间戳重建用（见 _batch_times）
         self._last_batch_t = 0.0
+        self._last_valid: Datagram | None = None
         # 最近一帧**新数据**的时刻（重复帧不推进）。状态文件的 t 用它，
         # 与 last_rx_t 分开：暂停时 t 冻住、last_rx_t 继续涨。
         self._last_frame_t = 0.0
@@ -1069,16 +1095,18 @@ class Recorder:
         self._was_on_track = False
         # 回收站清理计时（主循环每小时查一次，超期文件删除）
         self._last_trash_check = 0.0
+        self._trash_thread: threading.Thread | None = None
+        self._clock_offset = time.time() - time.monotonic()
         # —— 每圈油耗（会话级）——
-        # GT7 不直接报油耗，用「圈首油量 - 圈末油量」差分估计。
-        # lap_fuel: [[第几圈, 该圈油耗百分比], ...]
+        # 每圈消耗等于圈首量加圈内加油量，再减圈末量。
+        # lap_fuel: [[本场冲线序号, 油耗百分点或净电耗 kWh], ...]，不可用为 None
         self.lap_fuel: list[list] = []
-        self._fuel_mark: float | None = None   # 圈首油量标记
+        self._balance = gt7_laps.FuelBalance(None)
         # —— 每圈成绩（会话级）——
-        # GT7 只报「最快圈 / 上一圈」两个字段，没有完整历史；
-        # 想显示每圈列表就得自己攒：lastLapTime 值变化 = 刚跑完一圈。
-        self.lap_times: list[list] = []      # [[第几圈, 毫秒], ...]
-        self._last_lap_ms_seen = 0           # 去重：同一圈会连续上报几百帧
+        # 连续圈号转换时先计数。窗口内补到的成绩按序号更新，同成绩也算一次。
+        self.lap_times: list[list] = []      # [[冲线序号, 毫秒], ...]
+        self._laps = gt7_laps.LapTracker()
+        self.lap_numbers: list[list[int]] = []
         # 本圈起点的墙上时刻。冲线那一帧更新；初值 = 场次起点。
         # 仪表盘用它算「本圈已用时」，否则只能给「场次已用时」。
         self._lap_started_at: float = 0.0
@@ -1155,10 +1183,10 @@ class Recorder:
             print(f"  PS5 来源: 仅接受 {ps5_mode}", flush=True)
         print(f"  赛道判定: 速度 ≥ {self.args.track_min_speed} km/h 且 ≥ {self.args.track_min_frames} 帧",
               flush=True)
-        print(f"  心跳保活: 每 {self.args.heartbeat_interval:.0f} 秒（必需，缺失会导致 PS5 停止发包）",
+        print(f"  心跳保活: 每 {self.args.heartbeat_interval:g} 秒（必需，缺失会导致 PS5 停止发包）",
               flush=True)
         print(f"  场次切分: 离开赛道 {self.args.off_track_timeout:.0f} 秒算一场结束"
-              f"（兜底：{self.args.session_gap:.0f} 秒无包）", flush=True)
+              f"（兜底：{self.args.session_gap:g} 秒无有效遥测）", flush=True)
         # 🔴 包类型的「已知坑」必须在启动横幅里说清楚，否则用户切了类型、
         #    界面一直"等待 PS5 进入赛道"，根本不知道是自己选错了。
         if self.args.packet_type == "~":
@@ -1185,159 +1213,67 @@ class Recorder:
             )
             self.log(self.decoder.last_warn, force=True)
 
+        try:
+            self._receive_loop(s1, s2, ps5_mode)
+        finally:
+            self._end_session()
+            s1.close()
+            s2.close()
+        print("[recorder] 已退出", flush=True)
+        return 0
+
+    def _heartbeat(self, sock: socket.socket, ps5_mode: str, *, probe=False) -> None:
+        """用已绑定的心跳端口发包。只有收到有效遥测才能确认来源。"""
+        targets = []
+        for ip in (self._last_source, None if ps5_mode.lower() == "auto" else ps5_mode,
+                   "255.255.255.255"):
+            if ip and ip not in targets:
+                targets.append(ip)
+        payload = self.args.packet_type.encode("ascii")
+        if probe:
+            self.log(f"启动探测：向 {len(targets)} 个目标发送 {self.args.packet_type} 心跳，"
+                     "等待有效遥测", force=True)
+        for ip in targets:
+            try:
+                sock.sendto(payload, (ip, PORT_HEARTBEAT))
+            except OSError as exc:
+                self.log(f"心跳发送失败 ({ip}): {exc}")
+
+    def _receive_loop(self, s1: socket.socket, s2: socket.socket, ps5_mode: str) -> None:
         if self.args.probe:
-            self.log("发送 Hello 探测包…")
-            discover_ps5(timeout=2.0)
-
-        last_active = 0.0
-        last_hb = time.time()      # 上次发心跳的时间
-        hb_count = 0# 已发送心跳次数
-        # 上次 touch status.json 的 mtime（供 Docker HEALTHCHECK 判活）。
-        # 初值取 0 而不是 now：启动后立刻 touch 一次，让 HEALTHCHECK 的
-        # start-period 一过就能拿到新鲜 mtime，不用等 20 秒。
-        last_status_touch = 0.0
-        batch: list[tuple[bytes, float]] = []   # (原始包, 到达时刻)
-        batch_addr = "0.0.0.0"
-
+            self._heartbeat(s1, ps5_mode, probe=True)
+        last_hb = time.monotonic()
+        last_status_touch = None
         while self.running:
-            # —— 用 select 等待，最多 20ms ——
-            #
-            # 为什么要用 select 而不是给每个 socket 设 timeout：
-            # 33739 端口平时几乎没有流量，若用阻塞 recvfrom + timeout，
-            # 会在这个端口上白等一整个超时周期，期间 33740 的包全部堆积，
-            # 下一轮被一次性读出 → 时间戳成簇 → G 力算不出、帧率虚高。
-            # select 让我们「谁有数据就读谁」，且等待时间可控。
             try:
                 ready, _, _ = select.select([s1, s2], [], [], 0.02)
             except (OSError, ValueError):
                 ready = []
-
+            batch = []
             for sock in ready:
+                port = PORT_HEARTBEAT if sock is s1 else PORT_ADVANCED
                 tag = "A" if sock is s1 else "B/C"
-                got = 0
-                # 把该 socket 当前可读的包**全部抽干**（非阻塞，读不到就停）
-                # 每轮上限 256，避免一次占用过久导致另一个端口饿死
-                while got < 256:
+                # 每个端口每轮最多取 256 包，原始接收量仅用于诊断。
+                for _ in range(256):
                     try:
                         data, addr = sock.recvfrom(2048)
-                    except (BlockingIOError, socket.timeout):
-                        break          # 队列空了
                     except OSError:
                         break
-
-                    got += 1
-
-                    # —— 来源 IP 过滤（--ps5 auto 时放行全部）——
+                    wall, mono = time.time(), time.monotonic()
+                    self._recv_by_port[tag] = self._recv_by_port.get(tag, 0) + 1
+                    if len(data) < MIN_PACKET_BYTES:
+                        continue  # 包括本机收到的单字节广播心跳
                     if not self._source_allowed(addr[0]):
                         if not self._logged_other_ip:
                             self._logged_other_ip = True
-                            self.log(
-                                f"已忽略来自 {addr[0]} 的包"
-                                f"（当前锁定 {ps5_mode}，如需接收请改 --ps5 auto）",
-                                force=True,
-                            )
+                            self.log(f"已忽略来自 {addr[0]} 的包（当前锁定 {ps5_mode}）", force=True)
                         continue
-
-                    # 记录见过的来源 IP（仪表盘显示用）
-                    self._seen_sources.add(addr[0])
-                    self._last_source = addr[0]
-
-                    # 收进本轮批量缓冲。
-                    # 🔴 必须**逐包记录到达时刻**，不能整批共用一个时间戳！
-                    # 踩过的坑：原先只存 data，批处理时统一传一个 now，
-                    # 结果同一批内几十帧的时间戳完全相同（实测 25 帧同一 t）。
-                    # 后果：
-                    #   · G 力恒为 0 —— 差分算加速度时 dt=0，被我的守卫跳过
-                    #   · 所有基于时间的分析（圈速、帧率、回放时间轴）全部失真
-                    # 正确做法：UDP 包从 socket 读出时就打时间戳。
-                    batch.append((data, time.time()))
-                    batch_addr = addr[0]
-                    got += 1
-                    # 按端口统计（诊断用：GT7 名义 60Hz，实测偏高需查明）
-                    self._recv_by_port[tag] = self._recv_by_port.get(tag, 0) + 1
-
-            # —— 批量处理本轮收到的包 ——
-            if batch:
-                # 🔴 先判「休眠间隔」，再刷新 last_active。
-                #    顺序反了的话，22 小时的间隔在检查时已经变成 0 ——
-                #    两场比赛会被写进同一个 jsonl（见 _gap_before_batch）。
-                gap = self._gap_before_batch(batch[0][1], last_active)
-                if gap:
-                    self.log(
-                        f"距上一帧 {gap:.0f} 秒（休眠/时钟跳变）→ 结束本场，"
-                        f"后续帧自动开新场", force=True)
-                    self._end_session()
-                    self._moving_frames = 0
-                    last_active = 0.0
-                now = time.time()
-                if self._last_source:
-                    batch_addr = self._last_source
-                # 🔴 批内时间戳重建：drain 是微秒级的，直接用 recvfrom 时刻会让
-                #    同一批的 dt≈0，G 力和距离积分全被 0.001 守卫跳过。
-                times = self._batch_times([b[1] for b in batch])
-                samples = self.decoder.decode_many(
-                    [b[0] for b in batch], times
-                )
-                # 🔴 处理完**必须清空**！这是本项目最隐蔽的 bug 之一。
-                # batch 定义在 while 之外，若不清空会一直累积，
-                # 于是每一轮都把**历史上所有包重新处理一遍**：
-                #   · 同一帧被反复落盘 → 47 秒跑出 28 万帧（实际仅约 2850 个包）
-                #   · 时间戳大量重复（旧包带着原始时间戳被重新写入）
-                #   · 文件暴涨（200MB / 47 秒）、CPU 白耗、内存持续增长
-                # 症状很像「数据重复」，但根因是循环里漏了 clear()。
-                batch.clear()
-                for smp in samples:
-                    if smp is not None:
-                        # 用该帧自己的到达时刻，而不是批次时间
-                        self._handle_sample(smp, batch_addr, smp.t)
-                last_active = now
-
-            # —— 心跳保活 ——
-            # ⚠️ 这是个容易漏但**必须**做的机制。
-            # GT7 要求客户端定期发心跳（内容就是一个字节 "A"），
-            # 否则 PS5 会认为客户端已断开、**停止发送遥测**。
-            # 社区实现都是「每收 100 个包或超时时发一次」
-            # （见 zetetos/gt-telemetry、snipem/go-gt7-telemetry）。
-            #
-            # 症状：刚启动能收几秒，之后 PS5 就不再发了。
-            # 原因：没发心跳，被 PS5 单方面判定断连。
-            #
-            # ⚠️ 广播并不可靠——某些网络配置下广播收不到。
-            #    所以**同时单播**给指定的 PS5 IP（--ps5 参数）。
-            #    这是实测最稳的做法。
-            if time.time() - last_hb >= self.args.heartbeat_interval:
-                hb_count += 1
-                # 目标列表：已知来源 + 指定的 PS5 + 广播（去重）
-                targets: list[tuple[str, int]] = []
-                for ip in (
-                    self._last_source,
-                    None if ps5_mode.lower() == "auto" else ps5_mode,
-                ):
-                    if ip and (ip, PORT_HEARTBEAT) not in targets:
-                        targets.append((ip, PORT_HEARTBEAT))
-                if ("255.255.255.255", PORT_HEARTBEAT) not in targets:
-                    targets.append(("255.255.255.255", PORT_HEARTBEAT))
-
-                for tgt_ip, tgt_port in targets:
-                    try:
-                        # 心跳字符决定 PS5 回哪种包：
-                        #   "A" → 296 字节基础包
-                        #   "B" → 316 字节（+5 个 float 运动数据，**本版未解码**）
-                        #   "C" → 368 字节（GT7 1.68+，**v1.7.0 起默认**），独有
-                        #         wheelSteeringAngle[2] / wheelBase / carCategory
-                        #   "~" → 344 字节，**解不开**（换了 key/nonce，见 README）
-                        s1.sendto(self.args.packet_type.encode("ascii"),
-                                  (tgt_ip, tgt_port))
-                    except OSError:
-                        pass
-                last_hb = time.time()
-                if hb_count == 1:
-                    self.log(
-                        f"已启用心跳保活（每 {self.args.heartbeat_interval:.0f} 秒"
-                        f"，目标 {len(targets)} 个，包类型 {self.args.packet_type}）"
-                        " —— 缺少它 PS5 会停止发遥测",
-                        force=True,
-                    )
+                    batch.append(Datagram(data, addr[0], port, wall, mono))
+            self._process_batch(batch)
+            mono = time.monotonic()
+            if mono - last_hb >= self.args.heartbeat_interval:
+                self._heartbeat(s1, ps5_mode)
+                last_hb = mono
 
             # —— 状态文件保活（仅 touch mtime，**不改内容**）——
             #
@@ -1361,8 +1297,8 @@ class Recorder:
             #   touch 只动 mtime，`t` 保持不变 —— 两个语义各管各的。
             #
             # 20 秒一次，比 HEALTHCHECK 的 120 秒阈值密 6 倍，留足余量。
-            if self.args.status_file and time.time() - last_status_touch >= 20.0:
-                last_status_touch = time.time()
+            if self.args.status_file and (last_status_touch is None or mono - last_status_touch >= 20):
+                last_status_touch = mono
                 self._touch_status_alive()
 
             # —— 场次边界（一）：离开赛道够久 → 结束本场 ——
@@ -1375,42 +1311,82 @@ class Recorder:
             # 回收站清理：每小时检查一次 _trash 里超期的已删除场次
             if time.time() - self._last_trash_check >= 3600:
                 self._last_trash_check = time.time()
-                self._cleanup_trash()
+                self._schedule_cleanup()
 
-            # 掉线检测：超过阈值无包则认为会话结束
-            if self.session and now_is_set(last_active):
-                idle = time.time() - last_active
-                if idle > self.args.session_gap:
-                    if self.session.recording_started:
-                        self.log(
-                            f"{self.args.session_gap:.0f} 秒无数据，"
-                            f"判定场次结束（PS5 可能已退出赛道）", force=True
-                        )
-                    self._end_session()
-                    last_active = 0.0
-
-            # 队列空时才让出 CPU（有数据时连续抽干，见上方批量读取）
+            self._check_idle(time.time(), time.monotonic())
             time.sleep(0.002)
 
-        self._end_session()
-        s1.close()
-        s2.close()
-        print("[recorder] 已退出", flush=True)
-        return 0
+    def _process_batch(self, batch: list[Datagram]) -> None:
+        """索引与原包一一对应。丢弃无效项后再按真实到达时刻划分连续段。"""
+        if not batch:
+            return
+        prepared = self.decoder.prepare_many([p.data for p in batch])
+        segment = []
+        for packet, sample in zip(batch, prepared, strict=True):
+            if sample is None:
+                continue
+            if segment:
+                prev = segment[-1][0]
+                elapsed = self._elapsed(packet.wall - prev.wall, packet.mono - prev.mono)
+                if elapsed > self.args.session_gap:
+                    self._accept_segment(segment)
+                    segment = []
+            segment.append((packet, sample))
+        if segment:
+            self._accept_segment(segment)
+
+    def _accept_segment(self, segment: list[tuple[Datagram, TelemetrySample]]) -> None:
+        first = segment[0][0]
+        self._check_idle(first.wall, first.mono)
+        raw = [p.wall for p, _ in segment]
+        stamps = self._batch_times(raw, end=raw[-1])
+        for (packet, sample), stamp in zip(segment, stamps, strict=True):
+            self._last_source = packet.source
+            self._seen_sources.add(packet.source)
+            self.decoder.finish_sample(sample, stamp)
+            self._handle_sample(sample, packet.source, stamp, received_at=packet.wall)
+            if self.session is not None:
+                self._last_valid = packet
+                self._last_batch_t = stamp
+
+    @staticmethod
+    def _elapsed(wall_gap: float, mono_gap: float) -> float:
+        # 正常计时用单调时钟。有些主机挂起时单调时钟停走，保留墙钟长跳保护。
+        return wall_gap if wall_gap - mono_gap > 1.0 else mono_gap
+
+    def _check_idle(self, wall: float, mono: float) -> None:
+        prev = self._last_valid
+        if prev is None:
+            return
+        gap = self._gap_before_batch(wall, prev.wall, mono_gap=mono - prev.mono)
+        if gap:
+            self.log(f"距上次有效遥测 {gap:g} 秒，结束本场", force=True)
+            self._end_session()
+
+    @property
+    def _fuel_mark(self):
+        """当前圈的起始原始能量读数。"""
+        return self._balance.start
+
+    def _on_track(self, sample: TelemetrySample) -> bool:
+        # 暂停时可能既没有速度也没有在场位。只延续已开录的同一有效圈，
+        # 不凭暂停位开录，也不阻止菜单态触发离场超时。
+        return (bool(sample.car_on_track)
+                or sample.speed_kph >= self.args.track_min_speed
+                or (sample.paused and self.writer is not None
+                    and gt7_laps.valid_lap(sample.lap) and sample.lap == self._laps.current))
 
     def _handle_sample(
-        self, sample: TelemetrySample, src_ip: str, now: float
+        self, sample: TelemetrySample, src_ip: str, now: float, *, received_at: float | None = None
     ) -> None:
         """
         处理一帧**已解密**的采样：赛道判定 + 落盘 + 状态文件。
 
-        ⚠️ 参数从 (data, addr, now) 变成 (sample, src_ip, now)——
-           因为解密已提到批处理层（decode_many）统一做了，
-           每包起一个解密进程的代价承受不起（60Hz × fork）。
+        now 是重建后的采样时间。received_at 是原包抵达的墙钟时间，用于判断连接。
         """
         # 收到包的时刻（含随后被去重丢弃的重复帧）。暂停时数据不变，
         # 但这个值一直在涨 —— 仪表盘用它区分「暂停」和「断线」。
-        self._last_rx_t = now
+        self._last_rx_t = now if received_at is None else received_at
 
         # —— 包类型不符的警告 ——
         # 🔴 请求 C 却收到 A，说明 GT7 还没按新包类型发（最常见的原因是
@@ -1448,9 +1424,7 @@ class Recorder:
         #   结论：**两个条件取「或」**，任一成立就算在赛道上。
         #   速度判定的副作用（回放也会被算进来）远小于
         #   「整场比赛丢数据」的代价。
-        on_track = bool(sample.car_on_track) or (
-            sample.speed_kph >= self.args.track_min_speed
-        )
+        on_track = self._on_track(sample)
 
         if on_track:
             self._moving_frames += 1
@@ -1490,7 +1464,7 @@ class Recorder:
             and on_track
             and self.session is not None
             and self.session.recording_started
-            and self._prev_lap >= 3
+            and 3 <= self._prev_lap < 65000
             and lap_now <= 1
         ):
             self.log(
@@ -1498,7 +1472,9 @@ class Recorder:
                 force=True,
             )
             self._end_session()
-        self._prev_lap = lap_now
+            self._moving_frames = 1  # 重开这一帧是新场的第一帧
+        if gt7_laps.valid_lap(lap_now):
+            self._prev_lap = lap_now
 
         # —— 去重：跳过与上一帧完全相同的帧 ——
         #
@@ -1513,9 +1489,13 @@ class Recorder:
             round(sample.throttle, 3), round(sample.brake, 3),
             round(sample.car_x, 3), round(sample.car_z, 3),
             tuple(round(t, 1) for t in sample.tyre_temp),
-            sample.flags,
+            sample.flags, sample.lap, sample.last_lap_ms, sample.quali_pos,
+            sample.gas_level, sample.gas_capacity, sample.paused,
         )
-        if sig == self._last_sig:
+        # 未开录时，同一有效样本也可能恰好达到连续帧门槛或重试时刻。
+        ready_to_start = (self.writer is None and self._moving_frames >= self.args.track_min_frames
+                          and time.monotonic() >= self._retry_writer_at)
+        if sig == self._last_sig and not ready_to_start:
             self.duplicate_frames += 1
             # 🔴 重复帧也要刷新状态文件：否则暂停超过 5 秒后 payload["t"]
             #    不再更新，仪表盘会把「暂停」误报成「断线」。
@@ -1528,15 +1508,15 @@ class Recorder:
 
         # 首帧 → 建会话（先建但不写盘，等确认在跑再写）
         if self.session is None:
-            sid = f"{int(now):x}{src_ip}"
             self.session = Session(
-                session_id=sid,
+                session_id="",  # 正式创建文件时才分配唯一 ID
                 started_at=now,
                 source_ip=src_ip,
                 recording_started=False,
             )
             self.log(f"收到 {src_ip} 的遥测包，等待车辆移动…", force=True)
 
+        starting = not self.session.recording_started
         # 还没确认在跑：累计够帧数才正式开始落盘
         if not self.session.recording_started:
             if self._moving_frames < self.args.track_min_frames:
@@ -1545,7 +1525,25 @@ class Recorder:
                     self._write_status(sample, now)
                 return
 
-            # 达到阈值 → 正式开始
+            # 文件与头部成功创建后才更新计数和清空上一场成绩。
+            self.session.powertrain = sample.powertrain
+            self.session.started_at = now
+            self.session.source_ip = src_ip
+            if time.monotonic() < self._retry_writer_at:
+                return
+            try:
+                self.writer = SessionWriter(Path(self.args.output), self.session)
+            except OSError as exc:
+                self._retry_writer_at = time.monotonic() + 1
+                self.log(f"开录失败，未创建可写场次，将重试：{exc}", force=True)
+                if self.args.status_file:
+                    self._write_status(sample, now, force=True)
+                return
+            self.session.recording_started = True
+            self.session_count += 1
+            # 序号在进程内连续，曲线窗口只包含本场，结束后保留到下次真正开录。
+            self._status_buf.clear()
+            self._history_session_id = self.session.session_id
             # 🔴 上一场的轨迹 / 圈速在这里清空（而不是场次结束时）：
             #    这样跑完回菜单后，仪表盘仍显示刚跑完的完整轨迹与圈速，
             #    直到下一场开跑才重置。
@@ -1555,15 +1553,11 @@ class Recorder:
             self._gg_last_t = 0.0
             self.lap_times.clear()
             self.lap_fuel.clear()
-            # 本场动力类型以首帧为准（同一场次不会换车），写进会话头
-            self.session.powertrain = sample.powertrain
             self.session.max_energy_recovery = 0.0
-            # 🔴 _last_lap_ms_seen 要初始化为**当前值**而不是 0：
-            #    否则录制启动帧自己就会触发一次「冲线」（0 → 有值），
-            #    lap_fuel 第一条恒为 0.0 的假圈。
-            self._last_lap_ms_seen = sample.last_lap_ms
-            self._fuel_mark = sample.gas_level   # 圈首油量从本场第一帧记起
-            self._prev_lap = -1
+            self._laps = gt7_laps.LapTracker()
+            self.lap_numbers.clear()
+            self._balance = gt7_laps.FuelBalance(None)
+            self._prev_lap = lap_now
             # 本圈起点的墙上时刻（见 _write_status 里的 lap_started_at）。
             # 场次开始时先按场次起点算，第一次冲线后自动切成真正的圈起点。
             self._lap_started_at = now
@@ -1573,11 +1567,6 @@ class Recorder:
             self._grid_start = (
                 sample.quali_pos if 0 < sample.quali_pos < 65000 else 0
             )
-            self.session.recording_started = True
-            self.session.started_at = now      # 用开跑时刻作为场次起点
-            self.session.source_ip = src_ip
-            self.session_count += 1
-            self.writer = SessionWriter(Path(self.args.output), self.session)
             self.log(
                 f"▶ 第 {self.session_count} 场：检测到车辆在赛道上，开始采集"
                 f"（已跳过前 {self._moving_frames} 帧未上赛道的数据）",
@@ -1591,40 +1580,44 @@ class Recorder:
         if sample.energy_recovery > self.session.max_energy_recovery:
             self.session.max_energy_recovery = sample.energy_recovery
 
-        # —— 每圈成绩：lastLapTime 变化 = 刚冲线 ——
-        # 不用圈号判断（不同模式下起点不一致），用「值变化」最稳：
-        # GT7 对同一个 lastLapTime 会连续上报几百帧，必须去重。
-        if sample.last_lap_ms and sample.last_lap_ms != self._last_lap_ms_seen:
-            # 🔴 能耗只在冲线时结算：_fuel_mark 是上一冲线时刻的能量读数，
-            #    差值 = 这一圈消耗了多少。若放在每帧执行，标记每帧被刷新，
-            #    差值永远只剩一帧的消耗（≈0），且 lap_fuel 会被灌满垃圾。
-            #
-            # ⚠️ 这条对油车和电车**通用**——因为 gas_level 在两种车上
-            #    都是「剩余能量」读数：燃油车是百分比（0~100），
-            #    纯电车是剩余电量 kWh。所以 lap_fuel 里的数字对电车就是
-            #    「每圈耗多少 kWh」，字段名沿用但单位随 powertrain 变化。
-            if self._fuel_mark is not None:
-                self.lap_fuel.append([len(self.lap_times) + 1,
-                                      round(self._fuel_mark - sample.gas_level, 2)])
-                if len(self.lap_fuel) > 60:
-                    self.lap_fuel = self.lap_fuel[-60:]
-            self._fuel_mark = sample.gas_level
-            self._last_lap_ms_seen = sample.last_lap_ms
-            # 🔴 冲线 = 新圈的起点。记下来，仪表盘才能算出**真正的**本圈用时。
-            #    在此之前仪表盘用的是「场次已用时」（latest.t - session_start），
-            #    那个不随圈重置 —— 主界面那个圈速大计时器其实一直在从场次
-            #    开始往上加，跑第 3 圈时显示的是 3 圈的累计时间。
-            #    这个时刻是精确的：last_lap_ms 变化的那一帧就是冲线那一帧。
+        # 圈号转换只结算一次。允许官方值在新圈开头延迟出现或修正。
+        previous = self._laps.current
+        event = self._laps.observe(sample.lap, sample.last_lap_ms)
+        level, cap = sample.energy_readings()
+        capacity = gt7_laps.capacity_of(cap, sample.powertrain)
+        if event is not None and event.new:
+            # 冲线时补油，先抵消跳升。下一圈只取补油后的读数作为起点。
+            self._balance.observe(level, capacity)
+            used, _ = self._balance.consumption()
+            amount = gt7_laps.fuel_value(used, self._balance.capacity, 2)
+            self.lap_fuel.append([event.number, amount])
+            del self.lap_fuel[:-60]
+        if self._laps.current != previous or starting:
+            self._balance = gt7_laps.FuelBalance(capacity)
             self._lap_started_at = now
-            self.lap_times.append([len(self.lap_times) + 1, sample.last_lap_ms])
-            if len(self.lap_times) > 60:      # 防止超长耐力赛撑爆状态文件
-                self.lap_times = self.lap_times[-60:]
+        self._balance.observe(level, capacity)
+        if event is not None:
+            if event.new:
+                self.lap_numbers.append([event.number, event.lap])
+                del self.lap_numbers[:-60]
+            if event.milliseconds is not None:
+                row = [event.number, event.milliseconds]
+                if self.lap_times and self.lap_times[-1][0] == event.number:
+                    self.lap_times[-1] = row
+                else:
+                    self.lap_times.append(row)
+                    del self.lap_times[:-60]
+        assert self.writer is not None
+        try:
+            self.writer.write(sample)
+        except OSError as exc:
+            self.log(f"场次写入失败，保留已写入的数据：{exc}", force=True)
+            self._end_session()
+            self._retry_writer_at = time.monotonic() + 1
+            return
         self.session.sample_count += 1
         self.session.last_sample_t = now
         self.session.state = SESSION_ACTIVE
-
-        assert self.writer is not None
-        self.writer.write(sample)
 
         # —— 累积行车轨迹与 G-G 散点（供仪表盘画轨迹图 / 抓地力圆）——
         # 🔴 只在赛道上时累积：菜单/结算画面里车的上报位置是固定点
@@ -1639,7 +1632,7 @@ class Recorder:
         #    走文件最简单可靠，且不触碰 UDP 主循环的性能。
         #    写文件只取最后一帧，开销可忽略。
         if self.args.status_file:
-            self._write_status(sample, now)
+            self._write_status(sample, now, force=starting or event is not None)
 
         if self.session.sample_count % 600 == 0:
             self.log(
@@ -1738,7 +1731,8 @@ class Recorder:
             pass
 
     def _write_status(self, sample: TelemetrySample, now: float,
-                      new_frame: bool = True) -> None:
+                      new_frame: bool = True, *, force: bool = False,
+                      ending: bool = False) -> None:
         """
         写状态文件（原子替换，避免仪表盘读到半截 JSON）。
 
@@ -1770,12 +1764,11 @@ class Recorder:
         # 当前是否在赛道上（仪表盘据此显示「在场/不在场」）
         # 口径必须与 _handle_sample 完全一致，否则界面会和实际记录不一致。
         # 同样是「或」逻辑——详见 _handle_sample 里关于 car_on_track 不可靠的说明。
-        on_track_now = bool(sample.car_on_track) or (
-            sample.speed_kph >= self.args.track_min_speed
-        )
+        on_track_now = self._on_track(sample)
 
         # —— 先无条件追加缓冲（每帧都要，曲线靠它）——
         if new_frame:
+            self._status_sample = sample
             self._frame_seq += 1
             self._last_frame_t = sample.t
             self._status_buf.append({
@@ -1793,7 +1786,7 @@ class Recorder:
             })
 
         # —— 再节流写文件（最多 20Hz）——
-        if now - self._last_status_write < 0.05:
+        if not force and now - self._last_status_write < 0.05:
             return
         self._last_status_write = now
         self._status_writes += 1
@@ -1803,7 +1796,8 @@ class Recorder:
                 "schema": 2,
                 # 最近一帧数据的序号（仪表盘按它续接/去重）
                 "seq": self._frame_seq,
-                # 最近一次**收到包**的时刻（含被去重的重复帧）。
+                "history_session_id": self._history_session_id,
+                # 最近一次收到有效遥测的时刻（含被去重的重复帧）。
                 # 与 t 分开：暂停时 t 不动、它在涨 → 仪表盘据此判「还连着」。
                 "last_rx_t": round(self._last_rx_t, 3),
                 # t = 最近一帧**新数据**的时刻；重复帧不推进它。
@@ -1820,8 +1814,14 @@ class Recorder:
                 # 按端口收包统计（诊断 176Hz 异常用）
                 "recv_by_port": dict(self._recv_by_port),
                 # 每圈成绩 [[第几圈, 毫秒], ...]（会话级，仪表盘画列表用）
+                "completed_laps": self._laps.completed,
+                "session_best_lap_ms": self._laps.best_ms,
+                "lap_numbers": list(self.lap_numbers),
+                "lap_time_updates": self._laps.corrections,
+                "lap_time_missing": self._laps.missing,
                 "lap_times": list(self.lap_times),
                 "lap_fuel": list(self.lap_fuel),
+                "fuel_unit": gt7_laps.fuel_unit(self._balance.capacity),
                 # 本场极速（会话级累计，不随历史缓冲滚动而变）
                 # 仪表盘原先显示的「极速」是从 600 帧窗口算的，
                 # 窗口一滚走数值就变了 —— 会让人以为读数不对。
@@ -1839,7 +1839,9 @@ class Recorder:
                 "history": list(self._status_buf)[-_STATUS_DELTA_FRAMES:],
                 # —— 新增：状态元信息 ——
                 # recording：是否已开始正式录制（vs 仅收到包但车没动）
-                "recording": self.session.recording_started,
+                "recording": self.session.recording_started and not ending,
+                "active_file": self.writer.path.name if self.writer and not ending else None,
+                "session_id": self.session.session_id if self.writer and not ending else None,
                 # 本次启动已记录的场次数 + 是否在赛道上（仪表盘显示用）
                 "session_count": self.session_count,
                 "on_track": on_track_now,
@@ -1863,59 +1865,63 @@ class Recorder:
             # 会让写入量翻十几倍（每秒几百 KB），拖慢收包主循环。
             # 地图和抓地力圆本来就是慢变量，2Hz 足够。
             # 仪表盘侧对「字段缺失」保持上一次的值，所以不会闪。
-            if now - self._last_geo_write >= 0.5:
+            if force or now - self._last_geo_write >= 0.5:
                 self._last_geo_write = now
                 payload["path"] = list(self._path)
                 payload["gg"] = list(self._gg)
 
-            tmp = self.args.status_file + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
-            os.replace(tmp, self.args.status_file)   # 原子替换
-        except OSError:
-            # 状态文件写失败不该影响采集，静默跳过
-            pass
+            storage.write_json(Path(self.args.status_file), payload, durable=False)
+        except (OSError, ValueError) as exc:
+            self.log(f"无法发布实时状态，场次录制仍在继续：{exc}")
+
+    def _schedule_cleanup(self) -> None:
+        """对账和扫描在后台进行，不能阻塞 UDP 接收。"""
+        if self._trash_thread is not None and self._trash_thread.is_alive():
+            return
+
+        def work():
+            root = Path(self.args.output)
+            storage.reconcile_all(root)
+            self._cleanup_trash()
+
+        self._trash_thread = threading.Thread(target=work, name="storage-cleanup", daemon=True)
+        self._trash_thread.start()
 
     def _cleanup_trash(self, now: float | None = None) -> int:
-        """清理回收站：删除 data/_trash/ 里超过保留期的场次文件。
-
-        ⚠️ _trash 里的文件已经是「用户删除」状态，这里只是延迟真删。
-        保留期 --trash-retention-days（默认 30 天，0 = 永不清理）。
-        返回删除的文件数。
-        """
-        now = time.time() if now is None else now
-        # 保留期优先读 data/settings.json（历史场次页可调，改完即生效），
-        # 没有该文件或值非法时回退到命令行参数。
-        retention = self.args.trash_retention_days
+        """只清理已登记且删除时间可靠的条目。旧文件 mtime 不参与保留期。"""
+        root = Path(self.args.output)
+        trash = root / "_trash"
+        if not trash.is_dir() or trash.is_symlink():
+            return 0
+        # 用同一个已核验的时刻判期和提交，扫描途中调快系统时间不能提前清空。
+        current = time.time() if now is None else now
+        if now is None and abs(current - time.monotonic() - self._clock_offset) > 300:
+            self.log("系统时间发生跳变，暂停清理，核对时间后重启录制器", force=True)
+            return 0
+        fallback = self.args.trash_retention_days
         try:
-            sf = Path(self.args.output) / "settings.json"
-            v = json.loads(sf.read_text(encoding="utf-8")).get("trash_retention_days")
-            if isinstance(v, (int, float)) and 0 <= v <= 3650:
-                retention = float(v)
-        except Exception:
-            pass
-        if retention <= 0:
+            days = storage.retention_days(root, fallback)
+            if days <= 0:
+                return 0
+            files = list(trash.glob("*.jsonl")) + list(trash.glob("*.jsonl.gz"))
+        except (OSError, ValueError) as exc:
+            self.log(f"回收站检查失败，跳过清理：{exc}", force=True)
             return 0
-        trash = Path(self.args.output) / "_trash"
-        if not trash.is_dir():
-            return 0
-        cutoff = now - retention * 86400
-        removed = 0
-        # 🔴 必须同时匹配 .jsonl.gz：归档只换后缀，回收站里的场次可能是
-        #    压缩过的。只 glob("*.jsonl") 会让保留期对归档场次完全失效。
-        for f in sorted(list(trash.glob("*.jsonl"))
-                        + list(trash.glob("*.jsonl.gz"))):
+        removed = skipped = 0
+        for f in files:
             try:
-                if f.stat().st_mtime < cutoff:
-                    f.unlink()
-                    removed += 1
-            except OSError:
-                continue
-        if removed:
-            self.log(
-                f"回收站清理：删除 {removed} 个超过 {retention:.0f} 天的已删除场次",
-                force=True,
-            )
+                change = storage.plan_change(root, f, "cleanup")
+                state = change.state
+                if not storage.expired(state, current, days):
+                    if not storage.valid_deletion(state, current):
+                        skipped += 1
+                    continue
+                storage.commit_change(change, now=current, days=fallback)
+                removed += 1
+            except (OSError, ValueError):
+                skipped += 1
+        if removed or skipped:
+            self.log(f"回收站清理：删除 {removed} 个，跳过 {skipped} 个未确认条目", force=True)
         return removed
 
     def _batch_times(self, raw_times: list[float],
@@ -1933,6 +1939,8 @@ class Recorder:
         按名义 60Hz 均分，别把一次卡顿摊成一个巨大的 dt。
         """
         n = len(raw_times)
+        if not n:
+            return []
         end = time.time() if end is None else end
         # 🔴 保证时间**严格递增**：解码是子进程调用，处理耗时可能超过一个
         #    60Hz 帧间隔，于是「上一批的 end」会晚于「本批首包的到达时刻」。
@@ -1942,23 +1950,26 @@ class Recorder:
             floor = self._last_batch_t + max(1, n) / 120.0
             if end < floor:
                 end = floor
-        if n <= 1:
+        if n == 1:
             # 单包也必须推进游标，否则下一批的 span 会从更早的时刻算起
-            t = raw_times[0] if n else end
+            t = raw_times[0]
             if self._last_batch_t > 0 and t < self._last_batch_t + 1 / 120.0:
                 t = self._last_batch_t + 1 / 120.0
             self._last_batch_t = t
-            return [t] if n else []
+            return [t]
         span = end - self._last_batch_t if self._last_batch_t > 0 else 0.0
-        if not (0.0 < span < 1.0):
+        if span <= 0:
             span = n / 60.0
+        elif span >= 1.0:
+            # 双端口积压可达 512 包。按 60 Hz 回推不得越过上一批最后一帧。
+            span = min(span, n / 60.0)
         self._last_batch_t = end
         start = end - span
         # (i+1)/n：首帧也分到一个 dt，否则它与上一批末帧的 dt=0 又被跳过
         return [start + span * (i + 1) / n for i in range(n)]
 
     def _gap_before_batch(self, first_packet_t: float,
-                          last_active: float) -> float:
+                          last_active: float, *, mono_gap: float | None = None) -> float:
         """本批首包距上一批的真实间隔；未超过 session_gap 时返回 0。
 
         🔴 必须在刷新 `last_active` **之前**调用，且用**包自己的到达时刻**：
@@ -1968,9 +1979,11 @@ class Recorder:
            真实数据 20261019_012823 就是这样：时间戳跳了 22 小时、圈号
            从中间重新计数，还留下 200%~362% 的假圈污染圈长基准。
         """
-        if self.session is None or not now_is_set(last_active):
+        if self.session is None or last_active <= 0:
             return 0.0
         gap = first_packet_t - last_active
+        if mono_gap is not None:
+            gap = self._elapsed(gap, mono_gap)
         return gap if gap > self.args.session_gap else 0.0
 
     def _check_off_track(self, now: float) -> None:
@@ -1996,7 +2009,17 @@ class Recorder:
 
     def _end_session(self) -> None:
         if self.writer:
-            self.writer.close()
+            try:
+                self.writer.close()
+            except OSError as exc:
+                self.log(f"场次关闭确认失败，保留文件待核验：{exc}", force=True)
+            if self.args.status_file and self._status_sample is not None:
+                self._write_status(self._status_sample, self._last_rx_t, new_frame=False,
+                                   force=True, ending=True)
+        self._moving_frames = 0
+        self._prev_lap = -1
+        self._status_sample = None
+        self._lap_started_at = 0.0
         self.writer = None
         self.session = None
         # 重置指纹：新场次的第一帧不该因为与上场末帧相同而被跳过
@@ -2008,10 +2031,10 @@ class Recorder:
         #    清空动作已移到「新场次开始」处（见 _handle_sample）。
         # 离赛道计时清零（新场次重新开始判定）
         self._off_track_since = 0.0
-
-
-def now_is_set(x: Any) -> bool:
-    return isinstance(x, float) and x > 0
+        self._was_on_track = False
+        self._last_valid = None
+        self._last_batch_t = 0.0
+        self.decoder.reset_motion()
 
 
 # ---------------------------------------------------------------------------
@@ -2028,11 +2051,18 @@ def main() -> int:
         except (AttributeError, ValueError):
             pass
 
+    if sys.argv[1:2] == ["storage"]:
+        from gt7_maintenance import main as maintain
+        return maintain(sys.argv[2:])
+
     p = argparse.ArgumentParser(
         description="GT7 遥测接收服务 —— 常驻监听并按场次落盘",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 示例：
+  # 停录后预览旧场次登记（加 --apply 执行）
+  python gt7-recorder.py storage migrate --root ./data
+
   # 自动识别任意来源的 PS5（推荐先用这个看能否收到）
   python gt7-recorder.py --output ./data
 
@@ -2048,7 +2078,7 @@ def main() -> int:
 会话如何自动切分：
   · 收到包但车没动（菜单/停车场/加载中）→ 只更新仪表盘，**不落盘**
   · 速度连续 N 帧 ≥ 阈值 → 判定开跑，自动建新场次文件
-  · 超过 --session-gap 秒收不到任何包 → 结束场次
+  · 超过 --session-gap 秒没有有效遥测 → 结束场次
   → 全自动，**不需要手动 start/stop**
         """,
     )
@@ -2077,14 +2107,13 @@ def main() -> int:
     )
     p.add_argument(
         "--session-gap", type=float, default=300.0,
-        help="多少秒收不到包就结束场次，默认 300。"
-             "⚠️ 不要设太短：玩家暂停游戏看菜单时遥测仍在发，"
-             "只有真正退出赛道才会断流",
+        help="连续多少秒没有有效遥测就结束场次，默认 300。"
+             "暂停时有效重复帧维持连接，心跳和无效包不会延长计时。",
     )
     p.add_argument(
         "--trash-retention-days", type=float, default=30.0,
         help="回收站（data/_trash/）里的已删除场次保留多少天，默认 30。"
-             "每天自动清理一次超期文件；设 0 = 永不自动清理。"
+             "每小时检查一次超期文件。设 0 关闭自动清理。"
              "注意 _trash 里的场次已是「删除」状态，这里只是延迟真删。",
     )
     p.add_argument(
@@ -2096,7 +2125,7 @@ def main() -> int:
     p.add_argument(
         "--heartbeat-interval", type=float, default=5.0,
         help="心跳保活间隔秒数，默认 5。"
-             "⚠️ 必须定期向 PS5 发 'A' 心跳，否则 PS5 会停止发送遥测",
+             "按所选包型发送心跳，否则 PS5 会停止发送遥测",
     )
     p.add_argument(
         "--packet-type", default="C", choices=["A", "B", "~", "C"],
@@ -2112,7 +2141,7 @@ def main() -> int:
     )
     p.add_argument(
         "--probe", action="store_true",
-        help="启动时发送 Hello 探测包，用于某些不主动广播的网络",
+        help="启动后立即向配置的目标和广播地址发送一次所选包型的心跳，随后按周期发送",
     )
     p.add_argument(
         "--decryptor", default="/app/gt7-decrypt",

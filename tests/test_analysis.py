@@ -104,7 +104,7 @@ class TestRaceLine:
 
 class TestAnalyzeCompare:
     def test_facade_shape(self):
-        frames = make_lap_frames(1, 600, 180.0) + make_lap_frames(2, 600, 175.0)
+        frames = make_lap_frames(1, 1500, 180.0) + make_lap_frames(2, 1500, 175.0)
         r = analyze_compare(frames)
         assert r["ref_lap"] == 1            # 最快圈做参考
         assert r["laps_analyzed"] == 2

@@ -1,7 +1,11 @@
 # GT7 Dash — 跑车浪漫旅 7 实时遥测仪表盘
 
 **PS5《Gran Turismo 7》官方 UDP 遥测 → 本地解密 → Web 实时仪表盘 + 公开数据 API。**
-单文件服务、Docker 一键部署、全部数据本地处理、不依赖任何第三方服务。
+录制器与仪表盘共用本地数据目录，支持 Docker 一键部署。
+
+> **从旧版升级前先停录，备份整个 `data/`，并同时更新两个服务。**
+> 新录制会写入 `data/.gt7/`，备份时请包含隐藏目录。旧场次登记前可查看和标注，无法压缩、移入或彻底删除。
+> 无完成圈的场次默认仅预览。详见[场次存储与升级](docs/场次存储与升级.md)。
 
 ![GitHub Actions](https://img.shields.io/github/actions/workflow/status/DC1024/gt7-dash/docker.yml?branch=main)
 ![GHCR](https://img.shields.io/badge/镜像-ghcr.io-blue)
@@ -44,7 +48,8 @@
 | [Wiki · 事件类型](https://github.com/DC1024/gt7-dash/wiki/事件类型) | 10 类事件的判据、证据、阈值怎么调 |
 | [Wiki · 部署与运维](https://github.com/DC1024/gt7-dash/wiki/部署与运维) | 部署 / 升级 / 回滚 / 排错 |
 | [Wiki · FAQ](https://github.com/DC1024/gt7-dash/wiki/FAQ) | 常见问题（收不到数据 / 没转角 / 球往反方向漂） |
-| [API文档.md](API文档.md) | 40 个端点的完整字段与单位（运行中也可 `GET /api/v1/docs`） |
+| [API文档.md](API文档.md) | 各端点的完整字段与单位（运行中也可 `GET /api/v1/docs`） |
+| [场次存储与升级](docs/场次存储与升级.md) | 登记旧数据、恢复中断操作、管理回收站、回滚 |
 | [docs/架构与运维.md](docs/架构与运维.md) | 数据流 / 模块边界 / 故障排查 |
 
 > Wiki 的**源**在仓库 [`wiki/`](wiki) 里（版本化、可 review），改完跑
@@ -91,16 +96,16 @@ Windows 可选教练配套包可由 `packaging/windows-coach/build.ps1 -CoachRep
 - **行车轨迹双着色**：详情页的「行车轨迹」卡片可在「按踏板着色」与「按 G 力着色」
   之间自由切换（与实时仪表盘的轨迹同算法），圈号也能就地切换、不必刷新页面——
   踏板口径下刹车粉→红、油门青→绿，G 力口径按合成 G 大小铺蓝→绿→橙→红
-- **圈间对比自选两圈**：参考圈与对比圈都可由下拉框指定，两圈圈长相差超过 2%
-  时给出提示（曲线按距离对齐，长了的那圈尾部会被截掉）
+- **圈间对比**可选择两个完整圈，按距离对齐到较短圈的末端。只有能确认位置的暂停才扣除。
+  遇到未解释的时间缺口时，保留原始速度轨迹，时间差标为“无法比较”
 - **图表点击放大**：所有图表点一下即全屏放大（canvas 按放大后的尺寸重绘、
   SVG 矢量缩放），Esc 或点空白关闭
 - **逐帧遥测可查可导**：场次详情页展示全通道时序曲线（速度 / 转速 / 油门 / 刹车 /
   档位 / 横向纵向 G / 油量）、可翻页的逐帧原始数据表，并支持按整场或单圈导出 CSV
 - **曲线十字光标读数**：鼠标划过逐帧曲线即出十字光标，点一下把读数钉住——
   该时刻的时间 / 速度 / 转速 / 油门 / 刹车 / 档位 / 横向纵向 G / 油量 / 圈号一目了然
-- **分段计时与理论最快圈**：把一圈切成 N 段（缺省 4），逐段对比你的最好成绩，
-  拼出「理论最快圈」，一眼看出哪一段在丢时间
+- **分段计时**默认按距离分为 4 段。实际最快圈优先采用官方成绩。
+  当最快圈可比且至少有两圈符合条件时，逐段取最短用时，计算理论最快圈和提升空间
 - **轮胎滑移**：由四轮角速度自标定轮胎半径，检测空转 / 抱死，前后轴分开标定
 - **走线偏差**：本圈相对参考圈的逐米横向偏移热力图，看你是走宽了还是切早了
 - **驾驶事件时间线**：**10 类**事件自动打点——打滑 / 碰撞 / 极限刹车 / 轮胎滥用 /
@@ -110,8 +115,10 @@ Windows 可选教练配套包可由 `packaging/windows-coach/build.ps1 -CoachRep
   `clip_start` / `duration`（含前后留白），做剪辑不用再自己找时间点
 - **录像对齐**：把行车记录仪视频绑到遥测时间轴上（`offset_s` 或自动探测），
   之后按遥测时刻就能定位到视频的第几秒
-- **进站与名次**：进站检测（油量环跳）/ stint 分析 / 实时名次时间线
-- **每圈圈速**：自动记录本场每一圈，最快圈高亮
+- **进站与名次**按超过 5 个百分点的加油记录划分跑段。均耗计入段内补给，
+  纯电车按 kWh 显示净电耗。跨终点线的稳定名次变化只记录一次，归到变化开始的圈
+- **每圈圈速**按连续圈号冲线累计，平局也计数。保留最近 60 条明细和全场最快成绩，
+  延迟到达的成绩在新圈前 5 个有效采样内更新
 - **场次自动切分**：以「是否在赛道上」为边界，跑完回菜单自动结束，每场比赛独立归档
 - **无损归档**：老场次自动压成 `.jsonl.gz`（无损，省 95% 空间），保留天数可调；
   也可以手动点「归档」。读的时候两种后缀都能直接打开
@@ -143,6 +150,8 @@ docker compose up -d
 
 > ⚠️ 两个服务都使用 `network_mode: host`——GT7 通过 UDP 广播发遥测，bridge 网络收不到。
 
+`docker compose ps` 可分别检查两个服务。录制器依靠 `/data/status.json` 的更新时间判活，仪表盘直连自己的 `/api/health`。PS5 离线时两个服务仍可健康。单独运行仪表盘时请[覆盖镜像默认探针](wiki/部署与运维.md#单独运行仪表盘)。
+
 ## 🔌 数据 API
 
 解密后的结构化数据通过 HTTP 公开（带 CORS），全部 **40 个端点**分组如下：
@@ -154,7 +163,7 @@ docker compose up -d
 | 逐帧与分析 | `/series`、`/frames`、`/csv`、`/raceline`、`/sectors`、`/slip`、`/deviation`、`/profile`、`/compare`、`/events`、`/pitstops`、`/highlights`、`/video` |
 | 赛道 | `/tracks`、`/sessions/<文件名>/track`、`/tracks/<id>/{rename,confirm,ref-line}`、`/tracks/register` |
 | 参考数据 | `/tyres` |
-| 回收站与设置 | `/trash/purge`、`/trash/<文件名>/{restore,delete}`、`/settings`、`/settings/{trash-retention,name-template,archive-after,event-thresholds}` |
+| 回收站与设置 | `/trash/purge`、`/trash/<文件名>/{restore,delete}`、`/settings`、`/settings/{trash-retention,auto-trash,name-template,archive-after,event-thresholds}` |
 | 文档 | `/docs` |
 
 ```bash
@@ -222,6 +231,7 @@ GT7 不下发赛道名，所以本服务**按轨迹形状自己认**：对某个
 实测区分度很足：同一赛道不同场次的指纹距离约 0.006，最近的不同赛道约 0.24
 —— 差 40 倍，所以阈值取 0.05 有充足余量。
 
+- 自动识别与手工注册只写入已确认关闭的场次。旧场次请先[离线登记](docs/场次存储与升级.md#登记旧数据)。识别期间可以改名，提交时会保留已确认的选择。
 - 打开 `/tracks`（顶栏「赛道地图」）看系统认出了哪些赛道，每条都画出形状图
 - 名字不对就改：改完点「保存」，或名字本来对就点「✓ 已记录」
 - 认领结果写进 `data/tracks.json`，**同赛道所有场次（含历史）一起生效**
@@ -251,7 +261,8 @@ gt7-dashboard ── HTTP :8787 ──► 浏览器仪表盘 / 公开 API v1
 - **解密**：Salsa20，key = `"Simulator Interface Packet GT7 ver 0.0"` 前 32 字节，
   nonce = `[iv ^ 0xDEADBEAF, iv]`（iv 在包偏移 0x40），
   解密后校验 magic `0x47375330`（小端 = `b"0S7G"`，不是 ASCII 直读！）
-- **心跳保活**：每 5 秒向 PS5 发 1 字节 `"A"`，缺失会导致 PS5 停止发送遥测
+- **心跳保活**默认每 5 秒发送 `--packet-type` 选定的单字节心跳。`--probe` 会在启动时立即发送一轮，后续仍按周期发送。只有收到有效遥测才更新来源与连接状态。
+- 回送的心跳和无效包不会阻止断流切场。暂停时的有效重复帧维持连接，录制文件中不会重复写入。
 - **场次切分**：以「离赛道持续 15 秒」为主边界（按墙上时钟检查，
   因为菜单里重复帧会被去重），圈数重置与包流超时作辅助
 - **字段偏移**：与 [InvoGT] 的 `createTelemetryPacket` 逐字段对齐并实测验证
@@ -291,6 +302,9 @@ GT7 用**心跳字符**决定发哪种包（本项目 `--packet-type` 就是改�
 ```
 gt7-recorder.py        遥测接收 / 解密 / 场次判定 / 落盘
 gt7-dashboard.py       Web 仪表盘 + 公开 API v1（含赛道识别 /tracks 页）
+gt7_storage.py         录制关闭记录 / 归档校验 / 回收站 / 中断对账
+gt7_maintenance.py     离线维护命令（gt7-recorder.py storage）
+gt7_laps.py            录制、列表和历史分析共用的冲线、加油与能耗规则
 gt7analysis.py         离线分析：圈速 / 分段 / 滑移 / 走线偏差 / 圈剖面 / 事件
 gt7-decrypt/           Salsa20 解密器（Go，静态编译）
 gt7-diagnose.py        收包诊断工具
@@ -301,7 +315,7 @@ docs/架构与运维.md      数据流 / 模块边界 / 故障排查 / 部署回
 wiki/                  Wiki 的源（协议与字段 / 事件类型 / 部署与运维 / FAQ）
 tools/sync_wiki.py     把 wiki/ 同步到 GitHub Wiki（改内部链接 + 增删页）
 wiki/                  协议与字段 / 事件类型 / 部署与运维 / FAQ
-tests/                 pytest 回归测试（828 项）
+tests/                 pytest 回归测试
 tools/capture_raw.py   原始包抓包器（不解析，先拿到字节再说）
 tools/analyze_surface.py    从抓包里找路面材质这类"小整数/字符数组"字段
 tools/analyze_b_packet.py   B 包那 5 个 float 是什么：逐项对拍

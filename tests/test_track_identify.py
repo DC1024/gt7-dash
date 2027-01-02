@@ -9,6 +9,8 @@ import math
 
 from pathlib import Path
 
+import gt7_storage as storage
+
 
 def _write_session(path: Path, frames) -> None:
     path.write_text(
@@ -16,6 +18,7 @@ def _write_session(path: Path, frames) -> None:
         + "".join(json.dumps(fr) + "\n" for fr in frames),
         encoding="utf-8",
     )
+    storage.register_legacy(path.parent, path)
 
 
 def _circle_frames(lap=1, samples=1500, radius=100.0, t0=0.0,

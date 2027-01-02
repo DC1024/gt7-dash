@@ -45,7 +45,7 @@
 |---|---|---|
 | GET | `/api/v1/sessions` | 历史场次文件列表 |
 | GET | `/api/v1/sessions/<文件名>` | 指定场次的统计摘要 |
-| GET | `/api/v1/sessions/<文件名>/download` | 下载原始 jsonl（attachment） |
+| GET | `/api/v1/sessions/<文件名>/download` | 按打开时的字节数下载原始文件，归档后返回 gzip 附件 |
 | POST | `/api/v1/sessions/<文件名>/favorite` | 收藏/取消收藏，body `{"value": true}` |
 | POST | `/api/v1/sessions/<文件名>/rename` | 改名，body `{"value": "新名称"}` |
 | POST | `/api/v1/sessions/<文件名>/archive` | 手动归档：就地压成无损 `.jsonl.gz`（正在录制的场次返回 400） |
@@ -86,11 +86,12 @@
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | `/api/v1/trash/purge` | 清空回收站（彻底删除全部） |
+| POST | `/api/v1/trash/purge` | 彻底删除已核验的回收站条目，返回 `purged` 和 `skipped` |
 | POST | `/api/v1/trash/<文件名>/restore` | 从回收站恢复场次到列表 |
 | POST | `/api/v1/trash/<文件名>/delete` | 彻底删除回收站中的单个场次 |
 | GET | `/api/v1/settings` | 回收站保留期/清单、归档保留期与场次命名模板 |
-| POST | `/api/v1/settings/trash-retention` | 回收站保留天数，body `{"value": 30}`（0=永不清理） |
+| POST | `/api/v1/settings/trash-retention` | 回收站保留天数，body `{"value": 30}`（0 关闭自动清理） |
+| POST | `/api/v1/settings/auto-trash` | 自动移入无完成圈的场次，body `{"value": true}` 启用，`false` 仅预览（默认） |
 | POST | `/api/v1/settings/name-template` | 场次默认命名模板，body `{"value": "{车型} {时间} {最快圈}"}` |
 | POST | `/api/v1/settings/archive-after` | 自动归档保留天数，body `{"value": 30}`（0=不自动归档） |
 | POST | `/api/v1/settings/event-thresholds` | 事件阈值，body `{"values": {"spin_lat_g": 1.2}}`；值传 `null` 表示恢复该键默认。未知键 / 非数字返回 400 |
@@ -111,27 +112,53 @@
 > 自己用的**内部接口**，不在 v1 承诺范围内（不保证兼容），这里不展开。
 >
 > 只有一个例外值得说明，因为自己写采集脚本时会用到 ——
-> `GET /api/state` 支持三个查询参数：
+> `GET /api/state` 支持以下查询参数。
 >
 > | 参数 | 默认 | 说明 |
 > |---|---|---|
 > | `frames` | 300 | 返回最近多少帧（夹在 10–600） |
 > | `since` | 无 | 只返回序号 `q` 大于它的帧（增量），用于减少重复传输 |
+> | `since_session` | 无 | 配合 `since` 传上次收到的 `history_session_id`，场次不符或序号回退时直接返回当前窗口 |
 > | `full` | 无 | `1` / `true` / `yes` 时**忽略 `since`**，强制返回整个窗口 |
 >
 > `full=1` 是给"刚从休眠唤醒、或网络断过一段，想立刻拿一份完整快照"
 > 的场景准备的。不加它也能拿到全量（每 20 次写入会有一帧全量），
 > 但那样得等一个周期；而消费方又没法自己算该等多久 —— `q` 是接收器
 > 的序号，不是它自己的进度。
+>
+> 换场后 `q` 可以继续递增。`history_session_id` 改变或 `seq` 回退时，用返回的新窗口替换本地曲线。仅传 `since` 时仍只返回更大的序号，换场后请用 `full=1` 补齐。旧版状态可能没有场次标识。
 
 `favorite` 与 `custom_name` 会合并在 `GET /api/v1/sessions` 的返回里
 （`favorite: bool`、`custom_name: string`），收藏的场次排在最前。
 列表每项还带 `car_name`（车型短名，从 `cars.csv` 查 ShortName，
 同目录的 `cars_extra.csv` 手工补充表优先，都查不到为 `CAR-ID-<码>`）。
-`anomalous: bool` 表示异常场次（没有任何完成圈 / 唯一圈 <20s，多为菜单、停车场、
-刚点火的残片）。这类场次在「历史场次」页加载时会**自动归档到下方回收站**（可恢复，
-保留期内可一键恢复），因此主列表里通常看不到它们；回收站卡片内可勾选「只看异常场次」
-单独筛出这些异常项。进行中的活场不会被误移（靠 status.json 的录制状态保护）。
+### 场次状态和回收站
+
+`GET /api/v1/sessions` 的每项包含以下字段。较早的服务可能省略这些字段。
+
+| 字段 | 含义 |
+|---|---|
+| `live` | 最多一项为真。用配置的状态文件、最近 5 秒的收包时间、正在录制的文件名和身份判断。暂停时重复帧仍刷新收包时间 |
+| `storage_state` | `OPEN` 尚未确认关闭，`CLOSED` 已关闭，`PENDING` 等待对账，`UNKNOWN` 未登记、状态不可读或文件不匹配。回收站已登记项为 `TRASHED` |
+| `revision` | 场次标识与当前代次组成的不透明字符串，无法确定时为 `null`。归档、移入和恢复后会更新 |
+| `read_error` | 正常时为 `null`。`incomplete_read` 表示读取未完成，`corrupt` 表示解析或压缩校验失败，`io_error` 表示文件读取失败 |
+| `anomalous` | 完整扫描后未发现有效完成圈，沿用 20 秒门槛。读取失败的文件不会据此标记为异常 |
+| `auto_trash_candidate` | 已确认关闭、无有效完成圈且没有恢复豁免，满足自动移入的预览条件 |
+| `keep_restored` | 显式恢复后为真，刷新、重启或压缩后仍保留。仍可手动删除 |
+
+`live=false` 可能只表示暂时断线。只有 `CLOSED` 场次可以归档或移入回收站。
+旧文件可浏览，停录并备份后使用 `python gt7-recorder.py storage migrate --root ./data` 预览，确认后加 `--apply` 登记。
+`GET /api/v1/settings` 中的 `auto_trash_enabled` 默认是 `false`。启用后，列表请求会再次独立扫描候选文件，确认版本和内容后才移入回收站。
+
+归档、移入、恢复或彻底删除单个文件时，建议在 POST 请求体中传入列表返回的 `{"revision":"…"}`。
+显式提供的 `revision` 必须是非空字符串。`null`、空串或类型错误返回 400，版本过期返回 409。
+清空回收站时传入 `{"revisions":{"X.jsonl.gz":"…"}}`，只删除清单内且版本匹配的文件，以免影响后来移入的记录。
+服务端返回 `purged`（已删除数量）和 `skipped`（跳过数量）。对于旧客户端的空请求体或 `{}`，服务端在读取请求体前记录目标版本或回收站清单，提交时再次检查。等待期间移入或同名替换的文件不会被删除。
+文件未确认关闭返回 400 和 `reason=recording`，找不到文件返回 404，未登记、版本过期、待对账或重名冲突返回 409，锁忙返回 503。发生冲突后应刷新清单再确认。
+
+`GET /api/v1/settings` 的 `trash` 数组保留 `name`、`modified`、`size_kb` 和 `anomalous`，并提供 `storage_state`、`revision`、`read_error`、`trashed_at` 和 `time_source`。
+`modified` 仍是文件修改时间。保留期从 `trashed_at`（Unix 秒）起算，`time_source` 为 `delete` 或 `migration`。旧回收站文件从登记时起获得完整保留期。
+时间未知时 API 返回 `null`，自动清理跳过该项。恢复后再删除会重新计时。手动彻底删除及清空回收站会跳过期限检查，仍须核验文件身份。
 
 ### 参数
 
@@ -157,9 +184,22 @@
 | `frames` | int | 本场已落盘帧数 |
 | `duration_s` | float | 本场时长（秒） |
 | `max_speed_kph` | float | 本场极速（km/h） |
-| `completed_laps` | int | 已完成圈数 |
-| `lap_times` | array | `[[第几圈, 圈速毫秒], ...]` |
-| `lap_started_at` | float | 当前圈起点的墙上时刻（秒，time.time()）。接收器每次冲线更新；仪表盘用它反推上一圈用时，作为 GT7 不报 last_lap 时的兜底圈速来源 |
+| `completed_laps` | int | 本场累计冲线次数，成绩缺失也计数。旧状态回退到最后一条成绩的序号 |
+| `lap_numbers` | array | `[[冲线序号, 游戏圈号], ...]`，中途开录时首个游戏圈号可能大于 1 |
+| `lap_times` | array | `[[冲线序号, 官方毫秒], ...]`，未收到有效成绩时该序号缺席 |
+| `lap_started_at` | float | 当前圈起点的 Unix 秒数，旧版缺失时为 0 |
+| `lap_time_updates` / `lap_time_missing` | int 或 null | 延迟补录或更正次数 / 暂无成绩的冲线次数，旧版可能为 `null` |
+| `lap_fuel` | array | `[[冲线序号, 每圈消耗], ...]`，缺读数或燃油净消耗异常时该值为 `null` |
+| `fuel_unit` | string 或 null | `pct` 表示每圈消耗的油箱容量百分点，`kWh` 表示净电耗，回充时可为负数 |
+
+`GET /api/v1/laps` 也返回 `completed_laps`、`lap_numbers`、`lap_times` 和本场 `best_lap_ms`。每种明细只保留最近 60 条，按冲线序号关联。明细滚动后总数和本场最快成绩仍保留。
+
+同场有效圈号为 1 至 64999。按采集顺序从第 n 圈进入第 n+1 圈才记一次冲线，开录、缺圈和回退只建立新基准。成绩取新圈前 5 个有效采样中 20000 至 3600000 毫秒的 `last_lap_ms`。若首个值与上次相同，先按平局记下，窗口内出现不同的有效值就原位更正一次。超过窗口仍相同时保留平局。仅凭这一字段无法区分真实平局与一直未刷新的旧值。
+
+### 历史统计 `GET /api/v1/sessions/<文件名>`
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
 | `car_code` | int | 车型码（全场非 0 众数；读不到为 0） |
 | `car_name` | string | 车型短名，`cars.csv` 查 ShortName（`cars_extra.csv` 补充表优先），查不到为 `CAR-ID-<码>` |
 | `car_maker` | string | 品牌名（内置厂商表）；查不到为空串 |
@@ -172,11 +212,11 @@
 |---|---|---|
 | `lap` | int | 圈号 |
 | `time` | float | 圈速（秒） |
-| `incomplete` | bool | true = 该圈数据不足 20s，判为不完整（不计入 best_lap） |
+| `time_source` | string | `official` 优先使用冲线成绩，缺失时用 `span` |
+| `span_s` / `dist_m` | float | 原始帧跨度（秒）和距离（米） |
+| `incomplete` / `reason` | bool / string | 未入选时返回 `true` 和原因 `too_short`、`incomplete_distance` 或 `lap_in_progress` |
 
-> 圈速/赛道线分析统一走 `clean_laps` 剔除假圈：前圈（开局排队静止）、
-> 末圈（完赛滑行离场）、菜单态（lap=65535），以圈距离偏离中位数判假。
-> 列表与详情里的圈速表都不再出现这些假圈。
+历史分析在剔除离场帧前提取冲线成绩。用时至少 20 秒、通过圈长完整性检查且已结束的圈才参与最快圈、对比和参考线选择。同成绩优先取圈号较小者。中间残圈仍可通过逐帧接口和 CSV 查看。没有合格走线的场次在参考线结果的 `skipped` 中说明原因。
 
 ### `car`（速度/温度/开度等的单位都标在字段名里）
 | 字段 | 单位 | 说明 |
@@ -200,8 +240,9 @@
 | `surface` | string | 四轮路面材质，4 个字符（FL/FR/RL/RR）：`T`=铺装 `C`=路肩 `G`=草地 `s`=砂石/泥地（小写），如 `TCTC`。没见过的字符照原样返回。**仅格式 C 有**，其余为 `null` |
 | `sway_ms2` | m/s² | 游戏直接给的**横向**加速度，**正 = 右转**。**仅格式 B/C 有** |
 | `surge_ms2` | m/s² | 游戏直接给的**纵向**加速度，正 = 加速、负 = 刹车。**仅格式 B/C 有** |
-| `fuel_pct` | 0~100 | 剩余油量百分比；**纯电车时是剩余电量 kWh**（看 `powertrain`） |
-| `fuel_capacity_l` | 升 | 油箱容量（纯电为 0） |
+| `fuel_pct` | % 或 kWh | 燃油车、混动和卡丁车取 `100 × gas_level / gas_capacity`。电车返回剩余 kWh。数据不足时为 `null` |
+| `fuel_unit` | string 或 null | `pct`、`kWh` 或未知。容量 5 L、余量 2.5 L 时返回 `50` 和 `pct` |
+| `fuel_capacity_l` | 升 | 原始油箱容量，纯电为 0，未提供时为 `null` |
 | `powertrain` | 枚举 | 动力类型：`fuel`（燃油/混动）/ `electric`（纯电）/ `kart` |
 | `energy_recovery` | kW 量级 | 能量回收功率；**仅扩展包(~)有值**，默认格式 A 恒为 0 |
 | `max_energy_recovery` | kW 量级 | 本场能量回收峰值 |
@@ -280,7 +321,7 @@
 | `GET /api/v1/sessions/<文件名>/raceline?lap=N` | 第 N 圈的**行车轨迹**（踏板 + G 力两套着色通道）；`lap` 缺省 = 最快圈 |
 | `GET /api/v1/sessions/<文件名>/sectors?n=4` | **分段计时 + 理论最快圈**；`n` = 段数（2~10，缺省 4） |
 | `GET /api/v1/sessions/<文件名>/slip?max_points=120` | **轮胎滑移**：空转 / 抱死检测；每圈曲线最多 `max_points` 点 |
-| `GET /api/v1/sessions/<文件名>/deviation?ref_lap=&cmp_lap=&step=5` | **走线偏差**：本圈相对参考圈的逐米横向偏移热力图；`ref_lap` 缺省 = 最快圈，`cmp_lap` 缺省 = 最后一圈 |
+| `GET /api/v1/sessions/<文件名>/deviation?ref_lap=&cmp_lap=&step=5` | **走线偏差**：本圈相对参考圈的逐米横向偏移热力图；默认用最快完整圈与其余完整圈中最后一圈比较 |
 | `GET /api/v1/sessions/<文件名>/events?lap=N` | **驾驶事件时间线**：打滑 / 碰撞 / 极限刹车 / 轮胎滥用 / 大油门 / 出界 / 压路肩；`lap` 缺省 = 全部圈 |
 | `GET /api/v1/sessions/<文件名>/highlights?top=10&pad_before=2&pad_after=1.5&min_score=0&types=&lap=` | **集锦剪辑时间轴**：事件按 `置信度×类型权重` 排序，每段给出可直接喂 ffmpeg 的 `clip_start` / `duration`（含前后留白）。`top=0` = 不限；`types` 逗号分隔过滤 |
 | `GET /api/v1/sessions/<文件名>/video` | **录像↔遥测锚点**：读取当前绑定（文件 / `offset_s` / 换算好的起止时刻） |
@@ -300,7 +341,7 @@
 | `thr` / `brk` | 油门 / 刹车开度 | %（0~100） |
 | `gear` | 档位 | — |
 | `glat` / `glon` | 横向 / 纵向 G（沿用游戏内 `g_force` 的横向在前定义） | g |
-| `fuel` | 油量百分比；纯电车无此口径时为 `null` | % |
+| `fuel` | 容量归一化的油量。纯电或读数不足时为 `null`，CSV 留空。空油箱为 0 | % |
 | `lap` | 圈号；`0` 表示尚未进入计时圈（菜单态哨兵 `0xFFFF` 也归一为 `0`） | — |
 
 `series` 额外返回 `laps[]`（每圈 `lap` / `t0` / `dur` / `frames`）、
@@ -342,9 +383,7 @@
 > 见「回收站与设置」一节。
 
 
-这两张卡片回答的是「我还能快多少」和「我的胎是怎么被糟蹋的」。
-两个接口都只依赖场次文件内容，服务端按场次记忆化，所以重复请求几乎零成本
-（实测首次 0.39s / 0.53s，命中缓存后 4ms / 6ms）。
+接口按场次文件版本缓存。分段缓存也区分当前圈及录制状态。
 
 ### `GET /api/v1/sessions/<文件名>/sectors?n=4` —— 分段计时 / 理论最快圈
 
@@ -355,27 +394,21 @@
 | 字段 | 说明 |
 |---|---|
 | `n_sectors` / `tol` / `dist_tol` | 段数 / 圈速容差（0.05）/ 圈长容差（0.03） |
-| `ref_dist_m` | 圈长中位数，圈长与它比对判断是否跑满整圈 |
+| `ref_dist_m` | 完整圈的基准距离，用于更严格的分段比较 |
 | `actual_best_lap` / `actual_best_s` | 实际最快圈号 / 圈速 |
 | `theoretical_best_s` | 理论最快圈（各段最快用时之和） |
 | `potential_gain_s` / `potential_gain_pct` | 潜在空间 = 实际最快 − 理论最快 |
 | `best_each_s[]` | 每段的场次最快用时 |
 | `counted_laps[]` | 参与计算理论值的可信圈 |
-| `partial_laps[]` | 圈长偏离中位数 >`dist_tol` 的圈，不给 `deltas` |
-| `reliable` / `note` | 理论值是否可信；不可信时 `note` 写明原因 |
-| `laps[]` | 逐圈 `{lap, total_s, dist_m, sectors[], counted, is_best, partial, deltas[]}` |
+| `partial_laps[]` | 距离不完整或偏离基准超过 `dist_tol` 的圈 |
+| `reliable` / `reason` / `note` | 是否能给出可信的理论值、原因码和说明 |
+| `laps[]` | 逐圈含 `lap`、`total_s`、`time_source`、`span_s`、`dist_m`、`sectors`、`counted`、`is_best`、`partial`、`reliable`、`reason`，可对比时附 `deltas` |
 
-两条口径必须**先过滤再计算**，否则数字会骗人：
+实际最快圈按历史统计口径选取。理论成绩还需要距离偏差不超过 3%、用时不超过最快圈的 105%，且驾驶时间可还原。若实际最快圈不可比或可计入圈少于两圈，保留实际成绩，`reliable=false`，理论值和提升量为 `null`，`best_each_s` 和 `counted_laps` 为空。无法比较的行用 `null` 填充分段，不提供分段差值。
 
-- **异常圈**：冲出赛道 / 进站 / 打转的圈里，某一小段可能"恰好很快"，把理论值
-  拉到不真实地低。实测同一场 23 圈不过滤得到 `+8.48%` 的假空间，只留
-  ≤最快圈×1.05 的 5 圈才是真实的 `+0.71%`。所以 `reliable` 只在可信圈
-  ≥2 个时为 `true`，否则宁可空着也不给一个会骗人的数字。
-- **残缺圈**：段边界按各圈**自己的**圈长等分，只有跑满整圈的圈边界才对得齐。
-  实测第 1 圈只有 6129.6m（最快圈 6937.8m，录像从半圈处开始），它的第 1 段
-  插出 25.2s，比全场最快的 33.2s 还"快" 8 秒 —— 纯属边界错位。更要紧的是
-  圈长偏短的圈**总时长也偏短，完全可能被选成 `actual_best`**，所以这一步
-  排在选最快圈**之前**，不只是从统计圈里剔掉。
+分段和圈间差共用驾驶时间。只在区间左端有明确的 `paused=true` 或 `flags & 0x02` 且时间与位置一致时，才扣除可定位的停顿。暂停时距停下位置不超过 0.5 米的坐标抖动不累加为行驶距离。原始坐标保留。标记损坏或互相矛盾时返回 `pause_conflict`。停车、低速和大间隔本身都无法证明暂停。`t`、`t_rel`、`span_s`、录像锚点和高光使用原始时间。
+
+设非暂停正间隔排除离群点后的中位数为 Δ。样本不足、时间倒退、标记冲突、位置异常、未解释间隔超过 `max(1 秒, 5Δ)` 或驾驶时长与官方值相差超过 `max(0.1 秒, 2Δ)` 时，返回对应的不可比原因。只在采样误差内对齐终点。若有暂停但缺官方用时，成绩只能取含暂停的跨度，该圈不参与理论提升计算。
 
 > `theoretical_best_s < actual_best_s` 是**正常**的，不要当 bug「修」成相等。
 > 残余偏差：同为完整圈时圈长仍有约 ±0.3% 的差（本次 5 个可信圈 6936~6960m），
@@ -431,10 +464,12 @@ POST /api/v1/tracks/1/ref-line
 做的事：
 
 1. 取该赛道挂靠的场次（新的优先，最多 `max_sessions` 场）；
-2. 每场取**最快圈**（优先 GT7 官方 `last_lap_ms`，与列表/详情同一口径）；
+2. 每场按用时和圈号选择有可用走线的最快完整圈。跳过损坏文件、录制中的文件以及身份或版本不符的已登记文件。无录制协议标记的旧场次仍可只读分析。
 3. 每圈按弧长等距重采样成 120 点（5km 赛道约每 42m 一个点）；
 4. 先按圈长剔除偏离中位数 >3% 的走线（跑错路线/多绕一段）；
-5. 剩下的**逐点取中位数**（不是平均 —— 一场冲出赛道就会把平均整体拉偏）。
+5. 剩下的走线逐点取中位数，减小单圈偏离的影响。
+
+写入前会复查来源文件的版本和赛道归属。来源发生变更时返回 409，保留上次成功生成的参考走线。若只修改了赛道名称，使用最新名称。
 
 返回：
 
@@ -483,7 +518,7 @@ spread 1.07m (p95 2.49m)   圈长 CV 0.0004
 
 | 字段 | 说明 |
 |---|---|
-| `ref_lap` / `cmp_lap` | 参考圈 / 对比圈；缺省 `ref_lap` = 最快圈、`cmp_lap` = 最后一圈 |
+| `ref_lap` / `cmp_lap` | 默认以最快完整圈为参考，对比其余完整圈中最后一圈。显式指定残圈、进行中或不存在的圈时返回 `reliable=false` 和原因，不替换圈号 |
 | `step` | 输出网格步长（米），1~50，缺省 5 |
 | `ref_len_m` / `cur_len_m` | 参考圈 / 本圈的长度（米） |
 | `coverage` | 本圈覆盖参考线的比例；< 0.6 ⇒ 残圈 ⇒ `reliable=false` |
@@ -572,17 +607,10 @@ RMS 距离 ~0.006，最近的不同赛道 ~0.24（7 场实测，间隔 43 倍）
   幸存圈里挑用时最短的——最快圈走线最干净。
 - 库存 `data/tracks.json`（边车文件，jsonl 不可变）。`tracks[].name` 为空
   表示未命名，详情页显示「未命名赛道 #N」并给 ✎ 改名入口。
-- 场次→赛道映射也在这个文件里：**详情页首次打开时识别并落库**，
-  列表页只读映射展示赛道名，绝不触发识别本身（那要解析整场 jsonl）。
-- 映射带场次文件的 `sig`（mtime+size）快照：文件继续写入后快照失配，
-  下次访问自动重算指纹——录制中途被扫到而建的「半圈赛道」会在跑完后
-  自愈并回真赛道，不再永久错分。
-- **识别只对「已跑完」的场次做**（无完成圈 / 唯一圈 <20s / 正在录制的活场
-  一律不进识别队列），从源头杜绝拿半圈指纹建赛道。
-- 一场都不挂、也未被你确认过的赛道会**自动进「已归档」区**
-  （`tracks[].archived=true`，含 `archived_at`/`archived_reason`），
-  语义同场次回收站：赛道页底部折叠展示，可恢复、可彻底删除。
-  `GET /api/v1/tracks` 每项带 `archived` / `archived_at` 字段。
+- 只有 `CLOSED` 且版本仍匹配的场次可以写入新映射。列表先显示缓存，再在后台为有完成圈的场次补齐或重算。详情页和 `/track` 也可触发识别。旧文件请先停录，按存储升级说明离线登记。
+- 识别在锁外计算形状指纹，提交时重读最新赛道库并重新匹配。手工注册一次写入场次映射、名称和确认标记。并发识别保留已确认的选择。
+- 映射用 `X.jsonl` 作键，兼容旧的 `X.jsonl.gz`。两条记录冲突时保留原文件。手工注册遇到未登记、版本变化或标注冲突返回 409，锁忙返回 503。
+- 旧映射的 `sig`（修改时间和字节数）失配时，后台重算未确认的映射。改挂后原赛道没有剩余场次时会进入已归档区，可在赛道页恢复。`GET /api/v1/tracks` 每项含 `archived` 和 `archived_at`。
 - 无有效圈的场次返回 `{error}`，不落库、不影响页面。
 
 ### 赛道 BoP 与官方 logo（附加字段，可为空）
@@ -645,6 +673,8 @@ RMS 距离 ~0.006，最近的不同赛道 ~0.24（7 场实测，间隔 43 倍）
 | `laps` / `lap_scope` | 本次覆盖的圈号清单 / `?lap=N` 的筛选值（0 = 全场） |
 | `thresholds` | 本次检测用的全部阈值（透明化，别猜） |
 
+- `lap_record` 仅在完整圈的官方用时严格快于先前完整圈的最佳官方用时时产生。首个有效成绩建立基准。
+- `overtake` 在连续有效圈间检测稳定名次，过滤无效名次、抖动和进站窗口。无效名次会中断稳定计时，恢复后须连续满足 `position_hold_s`（默认 0.5 秒）。缺圈、重开、无效圈、时间未递增或相邻间隔超过 1 秒时重置。事件属于新稳定名次的首帧所在圈，恰好在新圈首帧变化时 `t_rel=0`。整场与单圈查询共享按文件版本和阈值缓存的结果。
 - 圈口径与圈速表 / 赛车线**共用 `clean_laps`**——检测器自带的
   `find_lap_boundaries` 不剔假圈，菜单态 / 前圈不会混进来。
 - 滑移率用前后轴分标定半径（`calibrate_wheel_radii`，与 `/slip` 同一次
@@ -727,28 +757,27 @@ t_video   = t_session − offset_s                  ← ffmpeg -ss 要的是这�
 
 ## 进站与名次
 
-`GET /api/v1/sessions/<文件名>/pitstops` —— 进站检测 / stint 分析 /
-实时名次时间线，三块一次算完（全场帧遍历一遍 ~0.3s，结果记忆化）。
+`GET /api/v1/sessions/<文件名>/pitstops` 返回加油记录、按整圈划分的跑段和名次时间线。
 
 | 字段 | 说明 |
 |---|---|
-| `powertrain` | `fuel` / `electric`（按全场 `gas_capacity` 众数判定；电车 `gas_capacity==0`） |
-| `pitstops[]` | `{lap(出站圈), prev_lap, t_rel(相对出站圈起点), before, after}`；判据 = 油量比上一帧高 >5 |
-| `stints[]` | 进站切开的跑段：`{stint, from_lap, to_lap, laps, dur_s, gas_start, gas_end, fuel_used, fuel_per_lap, after_stop}` |
-| `positions[]` | 每圈末名次 `{lap, pos}`（画时间线的骨架） |
-| `pos_events[]` | 名次逐帧变化：`{lap, pos, t_rel, from, delta}`；`delta<0` 超车、`>0` 被超；首个事件无 `from` |
+| `powertrain` | `fuel`、`kart`、`electric` 或 `unknown`，按可用容量和旧文件动力类型判定 |
+| `fuel_raw_unit` / `fuel_unit` | 原始单位 `L` 或 `kWh`，策略单位 `pct` 或 `kWh`，无法确定时为 `null` |
+| `pitstops[]` | `lap`、`prev_lap`、`t_rel`（圈内原始秒）、`before` 和 `after`（加油前后原始量） |
+| `stints[]` | `stint`、`from_lap`、`to_lap`、`laps`、`dur_s`、`after_stop` 和下述能量字段 |
+| `gas_start` / `gas_end` | 跑段的首末原始读数 |
+| `fuel_used` / `fuel_per_lap` | 原始单位的跑段消耗和每圈均耗，电车按净电耗计算 |
+| `fuel_used_pct` / `fuel_per_lap_pct` | 跑段和每圈消耗的油箱容量百分点，纯电为 `null` |
+| `fuel_reason` | 正常为 `null`，有缺口、容量变化或异常负油耗时给出原因，消耗字段为 `null` |
+| `positions[]` | 每圈末名次 `{lap, pos}` |
+| `pos_events[]` | 逐帧名次变化 `{lap, pos, t_rel, from, delta}`，负数为提升。需要稳定名次和进站过滤时用 `/events` |
 | `laps_list[]` / `lap_durs{}` | 有效圈号清单 / 每圈时长（秒） |
 
-- 🔴 **进站判据是油量环跳**：GT7 油量只会单调消耗（进站加油才会大幅上升）。
-  遍历范围是 `clean_laps` 的有效圈——菜单态/离场段的「油量重置回满」
-  （场次结束后 gas 回 100）**不会**被误判成进站。电车**不检测**——进站不
-  加油，电量回升可能来自再生回充，环跳判据不成立。
-- 🔴 **名次来自 `quali_pos`(0x84)**：比赛进行中它是**当前名次**（逐帧实时变，
-  实测一场 1~20 名全出现、49 次变化），不是排位成绩；0/65535 是菜单态哨兵。
-  真正的发车位在接收器开跑瞬间的快照 `grid_start` 里。
-- 🔴 **轮胎磨损广播协议里没有**（296 字节包无 wear 字段），这张卡**不含换胎
-  判定**——轮胎寿命请看游戏内 HUD 自行判断。胎温（`tyre_temp`）协议里有，
-  但列式存储未存、且温度 ≠ 磨损，不要拿它当磨损用。
+相邻有效油量上升**超过 5 个百分点**时记录加油。跑段消耗等于段首量加段内加油增量之和，再减段末量。恰在段界加油时，下一段的首量已含补给，只计算一次。每圈均耗用跑段消耗除以该段圈数。例如从 80 L 降至 75 L，补到 95 L 后降至 85 L，这段消耗 15 L。
+
+电车**不检测**加油，回充可以产生负净电耗。原始记录保留 `gas_level` 和 `gas_capacity`。实时与历史计算均使用录制文件中保留两位小数的读数判断加油。旧记录缺容量时可按明确的 `kart` 或 `electric` 补足单位。旧状态的每圈原始量只换算一次，新状态按 `fuel_unit` 读取。
+
+比赛中 `quali_pos` 为当前名次，0 和 65535 为哨兵。轮胎磨损广播协议里没有，不能据此判断换胎时机。
 
 ## 可选教练服务
 
@@ -795,32 +824,11 @@ t_video   = t_session − offset_s                  ← ffmpeg -ss 要的是这�
 圈长不足 200 m、或帧数不足 20、或该圈不在有效圈里时返回 `{"error": ...}`
 （额外给 `why` 与 `available_laps`），**不返回半成品关键点**。
 
-### 🔴 正在跑的那一圈不能当参考圈
+### 正在录制的圈
 
-一场正在录制的比赛里，圈号最大的那一圈还在跑：它时长更短（在 `clean_laps`
-的速度积分口径下反而"最快"）、坐标折线只覆盖半条赛道。拿它当参考，实时最近点
-定位会大面积失配 —— 实测横向误差飙到 **300 m**（≈ 车在 5 秒里跑过的距离），
-而表现形式是"偶尔算错"而不是报错。
+仅对正在录制的文件，从原始帧末尾回溯，取最后一个有效圈号，跳过 0 和 65535 等哨兵。目录中其他场次的录制状态不影响本文件。`meta.recording` 表示正在录制，`meta.in_progress_lap` 给出当前圈或 `null`。
 
-所以录制进行中时，本接口会排除**原始帧里圈号最大的那一圈**（判据取原始帧的
-最大圈号，不是 `clean_laps` 过滤后的 —— 半圈常已被当假圈剔掉，那时取过滤后的
-最大值会误伤一个跑完了的合法圈）。`meta.recording` 会说明当前是否录制中，
-`why` 为 `lap_in_progress` 时表示请求的正是那一圈，`no_lap` 表示一圈都还没跑完。
-
-**⚠️ 有一个例外必须由调用方自己兜住：本场只有一圈时。** 那时上面那条排除
-规则会把唯一的一圈也排掉（等于永远没有参考圈可用），所以接口会**退回把这一圈
-（半圈）发出去**。而这一刻 `recording` / `available_laps` 与"已经跑完一圈"时
-**长得一模一样** —— 光看"有没有拿到 profile"分不出来。所以响应里明说了：
-
-| 字段 | 含义 |
-| --- | --- |
-| `meta.in_progress` | **返回给你的这一圈还在跑**（只有上面那个例外才为 `true`）。消费方必须据此拒绝它 |
-| `meta.in_progress_lap` | 原始帧里圈号最大的那一圈（= 正在跑的那一圈；没在录制时为 `null`） |
-
-`s_m` 那套最近点定位对这个字段特别敏感：半圈的折线只覆盖半条赛道、圈长还随车
-前进一直变（实测一场里 5491 m 一路涨到 7493 m），拿它定位会得到几十米的横向
-误差（表现为"出界了"和指错位置的刹车预告），**而且只在开局那几十秒出现**，
-极难复现。
+已有可读的已结束圈时，显式请求当前圈返回 `why=lap_in_progress` 和 `available_laps`。仅有正在跑的圈时保留临时定位能力，`meta.in_progress=true`。该轨迹尚不完整，不能用于正式参考线或最快圈统计。关闭录制后按历史文件重新计算剖面。
 
 ## 使用示例
 
@@ -863,20 +871,31 @@ curl -o lap3.csv "http://localhost:8787/api/v1/sessions/SESSION.jsonl/csv?lap=3"
 - v1 字段**只加不改名不改单位**；将来不兼容的改动会升到 v2 并保留 v1
 - `history` 的条数上限 600；`path`/`gg` 上限 4000/1200 点
 - `frames` 的 `limit` 上限 1000；`series` 的 `max_points` 上限 6000
-- 服务器单线程 HTTP，请勿高频轮询（≥100ms 间隔为宜）
+- HTTP 服务同时处理最多 48 个连接，额外连接排队。实时轮询建议至少间隔 100 ms。
+- `/api/health` 的 `ok` 表示仪表盘能响应。`last_rx_age` 按最后一次有效遥测的接收时间计算，包括游戏暂停时的重复帧。回送心跳、短包和校验失败的报文不会维持连接状态。
 
 ## 传输与归档
+
+### 场次文件名和附件
+
+- URL 中的文件名按单个路径段做一次 UTF-8 百分号编码，可用 `encodeURIComponent(file)` 或 Python 的 `quote(file, safe="")`。查询参数也只编码一次。文件名里的加号用 `%2B`，百分号用 `%25`。JSON 请求体中的 `file` 直接传原始文件名。
+- 路径分隔符、控制字符、错误转义、非法 UTF-8、符号链接及非场次文件返回 404。回收站接口单独限定在 `_trash` 目录。
+- `/download` 用已打开的文件句柄取长度，只发送 `Content-Length` 声明的字节。录制可以继续写入，下载的末行可能尚未写完。需要完整数据时请等场次关闭。连接提前中断时丢弃不完整的附件并重试。
+- `Content-Disposition` 同时提供 ASCII 回退名 `filename` 和 UTF-8 编码的 `filename*`，客户端优先使用后者。
 
 ### 响应压缩与连接复用
 - **gzip 压缩**：客户端带 `Accept-Encoding: gzip` 时，正文（JSON / HTML / 页面）自动压缩（level 6）；附件类下载（CSV、`/download`）**不压缩**，避免浏览器把文件存成 `.gz`。可用 `--no-gzip` 启动参数关掉（排障 / 抓包看明文）。
 - **HTTP/1.1 keep-alive**：默认连接复用；客户端可发 `Connection: close` 显式关闭。多请求场景（如详情页并行取数）较无 keep-alive 提速约 10×。
 
 ### 圈间对比轻量接口 `/compare`
-`GET /api/v1/sessions/<文件名>/compare?ref_lap=N&cmp_lap=M`（可加 `&race_line=0`）返回 `compare_session` 同款结构，**不含**占 73% 体积的 `race_line`（行车轨迹卡会自己另行取 `/raceline`）。详情页切参考圈 / 对比圈时只取这一份并重画依赖它的三块，不刷新整页（整页重来约 196KB / 720ms，XHR 约 8KB / 590ms），且不闪屏。
+
+`GET /api/v1/sessions/<文件名>/compare?ref_lap=N&cmp_lap=M` 返回可选完整圈 `lap_summary`、`ref_lap`、`cur_lap`、速度极值和按距离对齐的 `time_diff`。传 `race_line=0` 可省略 `race_line`。
+
+`time_diff.step` 与 `grid` 以米计。`diff_ms` 是对比圈减参考圈的驾驶时间差，正值表示较慢。`ref_t_rel_ms` 为参考圈的驾驶相对毫秒。任一圈无法比较时，`reliable=false`，`reason` 给出原因，保留 `step`，`grid`、`diff_ms`、`ref_t_rel_ms` 同时为空。原始速度轨迹和录像时间仍可单独读取。
 
 ### 存储归档（无损）
-- 老场次自动 gzip 压缩为 `<名>.jsonl.gz`（体积约 1/8~1/10，**无损、字节可还原**），后台静默进行，不阻塞列表页；正在录制（文件近 20s 内有写入）的活场不归档。
+- 仅对有关闭记录且快照匹配的场次执行后台 gzip 压缩。完整解压校验字节数、摘要和 CRC，通过且体积更小时才发布 `<名>.jsonl.gz`。长暂停和状态文件过期均不会解除录制保护。
 - `GET /api/v1/sessions` 每条带 `archived: bool` 字段标明是否已压缩。
 - 自动归档保留期：`POST /api/v1/settings/archive-after {"value": 30}`（天，0=不自动归档，上限 3650）。
-- 访问归档场次无需改 URL：`/session`、`/api/v1/sessions/<名>`、`/series`、`/csv` 等都会用 `resolve_session` 自动兜底成 `.jsonl.gz`；`/download` 与 CSV 导出会自动带 `.gz` 后缀。
+- 访问已归档的场次可沿用原 `.jsonl` 书签。`/download` 传输实际的 `.jsonl.gz` 文件，CSV 导出仍是带 UTF-8 BOM 的 `.csv`。
 - 收藏 / 自定义名 / 赛道库映射都以**未压缩基名** `X.jsonl` 为键，归档只换后缀不丢标注。

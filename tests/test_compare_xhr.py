@@ -63,3 +63,22 @@ def test_compare_路由不会被通用场次路由吞掉(dash):
         import inspect
         src = inspect.getsource(dash)
     assert 'path.endswith("/compare")' in src
+
+
+def test_no_stale_curve_when_switching_to_an_unreliable_lap(compare_js, dash):
+    change = compare_js.split("window.cmpLapChange = function", 1)[1]
+    assert change.index("replaceChildren()") < change.index("fetch(")
+    assert "'diffSvg'" in change and "'pvBody'" in change
+    assert change.index("if (request !== cmpRequest) return;") < change.index("CMP = d;")
+    assert change.index("d.file = CMP.file;") < change.index("CMP = d;")
+    draw = compare_js.split("window.drawCmpDiff = function", 1)[1]
+    assert draw.index("svg.replaceChildren()") < draw.index("d.reliable === false")
+    assert "无法比较" in draw
+    assert "r.sectors[j] == null ? '无法比较'" in dash._ANALYSIS_TMPL
+
+
+def test_dependent_cards_ignore_superseded_requests(compare_js, dash):
+    assert "request !== rlRequest" in compare_js
+    assert "request !== dvRequest" in dash._DEVIATION_TMPL
+    assert "request === secRequest" in dash._ANALYSIS_TMPL
+    assert "window.dvSetRef(d.ref_lap, d.cur_lap)" in compare_js
